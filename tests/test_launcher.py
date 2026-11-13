@@ -1720,6 +1720,8 @@ def test_linear_refuses_a_user_past_its_hourly_complexity(external_services: Run
 
 
 @pytest.mark.flaky
+# The bucket holds 2,500 requests, and the burst that empties it is sent one request at a time.
+@pytest.mark.timeout(60)
 def test_linear_refuses_a_user_past_its_hourly_requests(external_services: RunningExternalServices) -> None:
     answers, elapsed_seconds = _linear_until_refused(external_services, "{ viewer { id } }", 3000)
     refused = answers[-1]
