@@ -733,6 +733,9 @@ def test_a_message_to_the_members_own_id_lands_in_their_im_with_themselves(
     assert (as_json["ok"], as_json["channel"]) == (True, own_im)
     opened = _slack_post(external_services, "conversations.open", users=own_id, return_im="true")
     assert (opened["ok"], opened["channel"]["id"], opened["channel"]["user"]) == (True, own_im, own_id)
+    # Search reads the im by the member's own name, as it reads an im with anyone else by theirs.
+    own_name = _slack(external_services, "auth.test")["user"]
+    assert _search(external_services, "in:@{}".format(own_name)) == [as_json["ts"], posted["ts"]]
 
     # The im is the member's alone: it is listed with the ims, and no channel gained a message.
     listed = _slack(external_services, "conversations.list", types="im")["channels"]

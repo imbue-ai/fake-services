@@ -384,7 +384,9 @@ export function create(seed, clock) {
         let ch;
         if (target.startsWith("@")) {
           const who = ss.users.all().find((x) => x.name === target.slice(1))?.user_id;
-          ch = ss.channels.all().find((c) => c.is_im && c.members.includes(auth.user_id) && c.members.includes(who));
+          // The token's own name reads their im with themselves, not every im they are in.
+          const isImWithWho = (c) => (who === auth.user_id ? sameMembers(c.members, [who]) : c.members.includes(auth.user_id) && c.members.includes(who));
+          ch = ss.channels.all().find((c) => c.is_im && isImWithWho(c));
         } else ch = namedChannel(target.replace(/^#/, "")) ?? ss.channels.findOneBy("channel_id", target.replace(/^<#|(\|[^>]*)?>$/g, ""));
         preds.push((m) => m.channel_id === ch?.channel_id);
       } else if (op?.[1] === "from") {
