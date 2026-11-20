@@ -3,8 +3,8 @@
 // channels, direct messages and users are dated, and channels peopled, from the seed's messages
 // (settle()); Slack methods answer GET; conversations.history takes oldest/latest/inclusive;
 // search.messages and search.all read the live store; users.conversations is conversations.list
-// narrowed to a user's memberships; a permalink names the workspace's own domain. See
-// launcher.mjs for the interface this module exports.
+// narrowed to a user's memberships; a permalink names the workspace's own domain; a member has a
+// direct message with themselves. See launcher.mjs for the interface this module exports.
 import crypto from "node:crypto";
 import { Hono, Store, WebhookDispatcher, authMiddleware, cors, createApiErrorHandler, createErrorHandler } from "@emulators/core";
 import { getSlackStore, seedFromConfig, slackPlugin } from "@emulators/slack";
@@ -497,17 +497,79 @@ export function create(seed, clock) {
     answer.messages = [...answer.messages.filter((m) => m.ts === ts), ...answer.messages.filter((m) => m.ts !== ts)];
     return Response.json(answer, { status: res.status });
   }
+  // Slack keeps every member an im with themselves, where a message can be tried out of anyone's
+  // sight: a message posted to the member's own id lands in it, and conversations.open with that id
+  // alone answers it. The package opens an im only with somebody else and refuses both. The im is
+  // made when first asked for, under an id derived from the member's, and served under the
+  // member's id as an im is under its other party's.
+  function ownIm(uid) {
+    const held = ss.channels.all().find((ch) => ch.is_im && sameMembers(ch.members, [uid]));
+    if (held) return held;
+    return ss.channels.insert({
+      channel_id: slackId("D", uid),
+      team_id: ss.teams.all()[0].team_id,
+      name: uid,
+      is_channel: false,
+      is_private: true,
+      is_im: true,
+      is_mpim: false,
+      is_open_by_user: { [uid]: true },
+      user: uid,
+      is_archived: false,
+      topic: { value: "", creator: "", last_set: 0 },
+      purpose: { value: "", creator: "", last_set: 0 },
+      members: [uid],
+      creator: uid,
+      num_members: 1,
+      last_read: {},
+    });
+  }
+  // The parameters that name the caller's own im, replaced by its id; null for any other request.
+  async function ownImParams(req, url, method, p) {
+    const uid = user(tokenUsers.get(await tokenOf(req, url)));
+    if (!uid) return null;
+    if (method === "chat.postMessage" && p.channel === uid) return { ...p, channel: ownIm(uid).channel_id };
+    const users = String(p.users ?? "").split(",").map((id) => id.trim()).filter(Boolean);
+    if (method === "conversations.open" && !p.channel && users.length && users.every((id) => id === uid)) {
+      const { users: _, ...rest } = p;
+      return { ...rest, channel: ownIm(uid).channel_id };
+    }
+    return null;
+  }
+  // The package names an im's user as its member other than the caller, so it names none for the
+  // caller's own im, where Slack names the caller.
+  async function withImUser(res) {
+    const answer = await answerOf(res);
+    const nameless = [answer?.channel, ...(answer?.channels ?? [])].filter((ch) => ch?.is_im && !ch.user);
+    if (!nameless.length) return res;
+    for (const ch of nameless) ch.user = ss.channels.findOneBy("channel_id", ch.id)?.user;
+    return Response.json(answer, { status: res.status });
+  }
+  // A request sent on with other parameters, in the encoding it came in: a JSON body's blocks and
+  // attachments are lists, which a form carries as text.
+  const withParams = (req, method, body) =>
+    req.method !== "GET" && (req.headers.get("content-type") ?? "").includes("json")
+      ? app.fetch(
+          new Request(new URL(`/api/${method}`, req.url), {
+            method: "POST",
+            headers: { authorization: req.headers.get("authorization") ?? "", "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        )
+      : asPost(req, method, body);
   async function apiRoute(req, url) {
     const method = url.pathname.slice(5);
     const p = await params(req);
     if (method === "search.messages" || method === "search.all") return search(req, p, method);
-    if (method === "users.conversations") return userConversations(req, p);
+    if (method === "users.conversations") return withImUser(await userConversations(req, p));
     if (method === "conversations.history" && (p.oldest || p.latest)) return history(req, p);
-    const res = await (req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
+    const own = await ownImParams(req, url, method, p);
+    const res = await (own ? withParams(req, method, own) : req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
     if (method in USER_ANSWERS) return withUpdated(res, USER_ANSWERS[method]);
     if (method === "chat.getPermalink") return withPermalink(res, p);
     if (method === "conversations.replies") return withParentFirst(res, p.ts);
     if (method === "chat.postMessage") await markThreadParent(res);
+    if (method === "conversations.info" || method === "conversations.list" || method === "conversations.open") return withImUser(res);
     return res;
   }
   async function route(req, url) {
