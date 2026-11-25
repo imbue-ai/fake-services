@@ -579,7 +579,7 @@ export function create(seed, clock) {
     // What a query is answered with. A field that is a function is resolved on demand with the
     // query's arguments, so a record's relations are read only when asked for.
     const fUser = (u) => u && {
-      id: u.linear_id, name: u.name, displayName: u.display_name, email: u.email, active: u.active, admin: u.admin, isMe: u.linear_id === me?.linear_id,
+      id: u.linear_id, name: u.name, displayName: u.display_name, email: u.email, avatarUrl: u.avatar_url, active: u.active, admin: u.admin, app: u.app, isMe: u.linear_id === me?.linear_id,
       createdAt: u.created_at, updatedAt: u.updated_at, url: `${orgUrl}/profiles/${u.display_name}`,
       assignedIssues: issuesOf((i) => i.assignee_id === u.linear_id),
       createdIssues: issuesOf((i) => i.creator_id === u.linear_id),
@@ -620,15 +620,21 @@ export function create(seed, clock) {
       activeCycle: () => fCycle(ls.cycles.findBy("team_id", t.linear_id).find(isActiveCycle)),
       issues: issuesOf((i) => i.team_id === t.linear_id),
     };
-    const fComment = (c) => ({ id: c.linear_id, body: c.body, createdAt: c.created_at, updatedAt: c.updated_at, url: `${orgUrl}/issue/${by(ls.issues, c.issue_id).identifier}#comment-${c.linear_id.slice(0, 8)}`, user: () => fUser(by(ls.users, c.user_id)), issue: () => fIssue(by(ls.issues, c.issue_id)) });
+    // The fake holds no comment threads, so every comment is a top-level one: its parentId is null.
+    const fComment = (c) => ({
+      id: c.linear_id, body: c.body, createdAt: c.created_at, updatedAt: c.updated_at, url: `${orgUrl}/issue/${by(ls.issues, c.issue_id).identifier}#comment-${c.linear_id.slice(0, 8)}`,
+      issueId: c.issue_id, parentId: null, user: () => fUser(by(ls.users, c.user_id)), issue: () => fIssue(by(ls.issues, c.issue_id)),
+    });
     const fRelation = (r) => ({ id: r.linear_id, type: r.type, createdAt: by(ls.issues, r.issue_id).created_at, issue: () => fIssue(by(ls.issues, r.issue_id)), relatedIssue: () => fIssue(by(ls.issues, r.related_issue_id)) });
     const fIssue = (i) => i && {
       id: i.linear_id, identifier: i.identifier, number: i.number, title: i.title, description: i.description, priority: i.priority, priorityLabel: PRIORITY_LABELS[i.priority],
       estimate: i.estimate ?? null, url: i.url, branchName: `${i.identifier.toLowerCase()}-${i.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}`,
       createdAt: i.created_at, updatedAt: i.updated_at, archivedAt: i.archived_at, canceledAt: i.canceled_at, completedAt: i.completed_at, startedAt: i.started_at, dueDate: i.due_date, trashed: null,
       team: () => fTeam(by(ls.teams, i.team_id)), state: () => fState(by(ls.workflowStates, i.state_id)), assignee: () => fUser(by(ls.users, i.assignee_id)), creator: () => fUser(by(ls.users, i.creator_id)),
+      delegate: () => fUser(by(ls.users, i.delegate_id)),
       project: () => fProject(by(ls.projects, i.project_id)), cycle: () => fCycle(by(ls.cycles, i.cycle_id)), parent: () => fIssue(by(ls.issues, i.parent_ref)),
       children: issuesOf((x) => x.parent_ref === i.linear_id),
+      labelIds: () => i.label_ids.filter((id) => by(ls.issueLabels, id)),
       labels: (a, _context, info) => connection(i.label_ids.map((id) => by(ls.issueLabels, id)).filter(Boolean).filter(where(a, info, labelView)), a, fLabel),
       comments: (a, _context, info) => connection(ls.comments.findBy("issue_id", i.linear_id).filter(where(a, info, commentView)).sort((x, y) => x.created_at.localeCompare(y.created_at)), a, fComment),
       relations: (a) => connection(relations.findBy("issue_id", i.linear_id), a, fRelation),
