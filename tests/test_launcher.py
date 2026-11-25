@@ -1102,46 +1102,46 @@ def test_a_dm_is_listed_by_its_type_and_read_like_a_channel_by_its_members(
 
 
 def test_a_message_to_the_members_own_id_lands_in_their_im_with_themselves(
-    external_services: RunningExternalServices,
+    fakes: RunningFakes,
 ) -> None:
-    own_id = _slack(external_services, "auth.test")["user_id"]
-    seeded_im = _dms(external_services)["im"]["id"]
+    own_id = _slack(fakes, "auth.test")["user_id"]
+    seeded_im = _dms(fakes)["im"]["id"]
 
     # Slack takes a member's own id as a channel and answers with the im it stands for.
-    posted = _slack_post(external_services, "chat.postMessage", channel=own_id, text="a trial run of the digest")
+    posted = _slack_post(fakes, "chat.postMessage", channel=own_id, text="a trial run of the digest")
     assert (posted["ok"], posted["channel"][0], posted["message"]["user"]) == (True, "D", own_id)
     own_im = posted["channel"]
     assert own_im != seeded_im
-    info = _slack(external_services, "conversations.info", channel=own_im)["channel"]
+    info = _slack(fakes, "conversations.info", channel=own_im)["channel"]
     assert (info["is_im"], info["user"]) == (True, own_id)
-    assert _slack(external_services, "conversations.members", channel=own_im)["members"] == [own_id]
-    history = _slack(external_services, "conversations.history", channel=own_im)["messages"]
+    assert _slack(fakes, "conversations.members", channel=own_im)["members"] == [own_id]
+    history = _slack(fakes, "conversations.history", channel=own_im)["messages"]
     assert [message["text"] for message in history] == ["a trial run of the digest"]
 
     # A JSON body lands in the same im, and opening a conversation with the own id alone answers it.
-    as_json = httpx2.post(
-        "{}/api/chat.postMessage".format(external_services.slack_url),
+    as_json = httpx.post(
+        "{}/api/chat.postMessage".format(fakes.slack_url),
         json={"channel": own_id, "text": "and a second one"},
         headers=_SLACK_HEADERS,
     ).json()
     assert (as_json["ok"], as_json["channel"]) == (True, own_im)
-    opened = _slack_post(external_services, "conversations.open", users=own_id, return_im="true")
+    opened = _slack_post(fakes, "conversations.open", users=own_id, return_im="true")
     assert (opened["ok"], opened["channel"]["id"], opened["channel"]["user"]) == (True, own_im, own_id)
     # Search reads the im by the member's own name, as it reads an im with anyone else by theirs.
-    own_name = _slack(external_services, "auth.test")["user"]
-    assert _search(external_services, "in:@{}".format(own_name)) == [as_json["ts"], posted["ts"]]
+    own_name = _slack(fakes, "auth.test")["user"]
+    assert _search(fakes, "in:@{}".format(own_name)) == [as_json["ts"], posted["ts"]]
 
     # The im is the member's alone: it is listed with the ims, and no channel gained a message.
-    listed = _slack(external_services, "conversations.list", types="im")["channels"]
+    listed = _slack(fakes, "conversations.list", types="im")["channels"]
     assert {channel["id"]: channel["user"] for channel in listed} == {
-        seeded_im: _user_ids(external_services)["claire"],
+        seeded_im: _user_ids(fakes)["claire"],
         own_im: own_id,
     }
-    joined = _slack(external_services, "users.conversations", types="im")["channels"]
+    joined = _slack(fakes, "users.conversations", types="im")["channels"]
     assert {channel["id"]: channel["user"] for channel in joined} == {
         channel["id"]: channel["user"] for channel in listed
     }
-    added = _control(external_services, "changes")["changes"]["slack"]["slack.messages"]["added"]
+    added = _control(fakes, "changes")["changes"]["slack"]["slack.messages"]["added"]
     assert [(message["channel_id"], message["text"]) for message in added] == [
         (own_im, "a trial run of the digest"),
         (own_im, "and a second one"),

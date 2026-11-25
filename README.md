@@ -237,6 +237,16 @@ seed and the rate limits and faults of the real service (the interface is docume
 in `launcher.mjs`'s `MODULES`. Its seed is `<name>.json` and its port `<NAME>_PORT`. A Google
 product is a module under `launcher/google/` (see `launcher/google.mjs`).
 
+## Keeping up with mngr-internal
+
+This repository's history is mngr-internal's history of these files, filtered
+to them by `git filter-repo`, with this repository's own commits on top. To
+bring later mngr-internal changes across: filter mngr-internal's `main` the
+same way into a fresh clone (the filter is deterministic, so the result shares
+this history), merge it here, run `scripts/port_launcher_tests.py` (which
+rewrites tests the merge brought across from the monorepo's dialect into this
+repository's) and the tests.
+
 ## Developing
 
 The launcher is Node (22 or newer). Its tests drive the real launcher over HTTP from pytest:
