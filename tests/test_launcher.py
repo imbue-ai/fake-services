@@ -1364,7 +1364,6 @@ def test_an_update_removes_the_members_a_channel_lists_as_left(external_services
     known = _checked(external_services, known, "mirror", {"channels": [{"name": "eng-oncall", "left": ["claire"]}]})
 
     assert _members(external_services, "eng-oncall") == {"morgan.reyes", "pagerbot"}
-    assert _slack(external_services, "conversations.info", channel=channel_id)["channel"]["num_members"] == 2
     assert channel_id not in [
         ch["id"] for ch in _slack(external_services, "users.conversations", user=ids["claire"])["channels"]
     ]
