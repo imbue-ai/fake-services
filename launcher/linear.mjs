@@ -1,6 +1,7 @@
 // The fake Linear: one GraphQL endpoint served from Linear's public schema by the resolvers here, on
 // a store that @emulators/linear seeds and resolves references in. Issues keep the seed's
-// identifiers and timestamps, with estimate, parent/children and relations; every other record takes
+// identifiers and timestamps (a comment moves its issue's updatedAt forward to it, as Linear does),
+// with estimate, parent/children and relations; every other record takes
 // the dates the seed states or derives them from the seed's records (settle()), and a project serves
 // its lead and planned dates; queries take nested filters, date/number comparators, orderBy and
 // searchIssues; a public field or argument the fake does not hold is answered empty and counted; a
@@ -530,6 +531,9 @@ export function create(seed, clock) {
         display_icon_url: null,
       });
       rec.created_at = rec.updated_at = clock.iso(c.created_at);
+      // A comment is activity on its issue: Linear moves the issue's updatedAt to it, which is how a
+      // downloader that walks issues by updatedAt learns of a new comment on an issue it holds.
+      if (rec.created_at > issue.updated_at) issue.updated_at = rec.created_at;
       comments++;
     }
     settle(before, stated);
