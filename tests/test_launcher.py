@@ -4,6 +4,7 @@ packages (`just minds-evals-external-services-install`)."""
 import base64
 import email
 import json
+import re
 import time
 from collections.abc import Callable
 from collections.abc import Iterator
@@ -11,6 +12,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 from typing import Any
 
 import httpx2
@@ -209,11 +211,15 @@ def _shifted_ms(stamp: str) -> int:
     return round((datetime.fromisoformat(stamp).timestamp() + EXTERNAL_SERVICES_TEST_SHIFT_SECONDS) * 1000)
 
 
-def _shifted_date_header(stamp: str) -> str:
-    """A seed's date as a Date header serves it under the test's shift: in the offset the seed states,
-    with the day unpadded as Gmail writes it."""
-    moment = datetime.fromisoformat(stamp) + timedelta(seconds=EXTERNAL_SERVICES_TEST_SHIFT_SECONDS)
+def _date_header(moment: datetime) -> str:
+    """An instant as a Date header states it, in the zone the instant is in, with the day unpadded as
+    Gmail writes it."""
     return "{:%a}, {} {:%b %Y %H:%M:%S %z}".format(moment, moment.day, moment)
+
+
+def _shifted_date_header(stamp: str) -> str:
+    """A seed's date as a Date header serves it under the test's shift, in the offset the seed states."""
+    return _date_header(datetime.fromisoformat(stamp) + timedelta(seconds=EXTERNAL_SERVICES_TEST_SHIFT_SECONDS))
 
 
 def test_the_stores_hold_the_seed_and_nothing_of_the_emulators_own(external_services: RunningExternalServices) -> None:
@@ -903,6 +909,121 @@ def test_a_relative_timestamp_may_count_from_the_end_of_an_earlier_step(
     )
     assert [message["text"] for message in replies["messages"]] == ["Opening a thread.", "Replying in it."]
     assert unknown.status_code == 400 and "nosuch" in unknown.json()["error"]
+
+
+def test_a_gmail_message_may_be_dated_relatively_with_its_offset_stated_apart(
+    external_services: RunningExternalServices,
+) -> None:
+    """An update's message dated `<step>+HH:MM:SS` lands that long after the step's last request, as a
+    Slack message does, and is history newer than the seed's; a relative instant carries no offset, so
+    `date_offset` states the Date header's, UTC when none is given, and an absolutely dated message may
+    not carry one."""
+    before = _gmail(external_services, "me/profile")
+    update = {
+        "messages": [
+            {**_PLACEABLE_EMAIL, "key": "relative-pacific", "date": "mirror+00:00:00", "date_offset": "-07:00"},
+            {
+                **_PLACEABLE_EMAIL,
+                "key": "relative-utc",
+                "date": "mirror+00:00:00.000001",
+                "in_reply_to": "invoice-followup",
+            },
+        ]
+    }
+
+    added = _add_after(external_services, "google", "mirror", update)
+    refused = _add_after(
+        external_services, "google", "mirror", {"messages": [{**_PLACEABLE_EMAIL, "key": "twice", "date_offset": "Z"}]}
+    )
+
+    assert added.status_code == 200, added.text
+    ended = _instant(_control(external_services, "health")["step_ends"]["mirror"]["last_request_at"])
+    keys = _message_keys(external_services)
+    pacific = _gmail(external_services, "me/messages/{}".format(keys["relative-pacific"]))
+    utc = _gmail(external_services, "me/messages/{}".format(keys["relative-utc"]))
+    # A microsecond of fraction is below the millisecond the fake keeps, so both land on the end itself.
+    assert pacific["internalDate"] == utc["internalDate"] == str(round(ended.timestamp() * 1000))
+    assert _headers(pacific)["Date"] == _date_header(ended.astimezone(timezone(timedelta(hours=-7))))
+    assert _headers(utc)["Date"] == _date_header(ended)
+    assert utc["threadId"] == keys["invoice-question"]
+    history = _gmail(external_services, "me/history", startHistoryId=before["historyId"])
+    assert [entry["message"]["id"] for record in history["history"] for entry in record["messagesAdded"]] == [
+        keys["relative-pacific"],
+        keys["relative-utc"],
+    ]
+    assert refused.status_code == 400 and "date_offset beside an absolute date" in refused.json()["error"]
+
+
+def test_the_build_check_and_the_fake_gmail_refuse_the_same_date_offsets(
+    external_services: RunningExternalServices,
+) -> None:
+    """A relatively dated message's `date_offset` is checked twice, at build and by the fake, and the
+    two agree on every value: an offset a real zone could have is taken by both, and one outside it
+    (or not an offset at all) is refused by both in the same words, before the fake would serve a Date
+    header with a malformed zone."""
+    service = service_named("google")
+    known = parse_service_seed(
+        service, external_services_fixture_text(EXTERNAL_SERVICES_SEED_FIXTURE, "google"), "seed"
+    ).known
+    refusal = "is not Z or a UTC offset such as +01:00 with hours up to 14 and minutes under 60"
+
+    for index, (offset, is_real) in enumerate(
+        (
+            ("Z", True),
+            ("+14:00", True),
+            ("-12:00", True),
+            ("+05:45", True),
+            ("+15:00", False),
+            ("-03:60", False),
+            ("+99:99", False),
+            ("PST", False),
+        )
+    ):
+        update = {
+            "messages": [
+                {
+                    **_PLACEABLE_EMAIL,
+                    "key": "offset-{}".format(index),
+                    "date": "mirror+00:00:00",
+                    "date_offset": offset,
+                }
+            ]
+        }
+        added = _add_after(external_services, "google", "mirror", update)
+        if is_real:
+            parse_service_update(service, json.dumps(update), known, "update", "mirror")
+            assert added.status_code == 200, (offset, added.text)
+        else:
+            with pytest.raises(TaskAuthoringError, match=re.escape(refusal)):
+                parse_service_update(service, json.dumps(update), known, "update", "mirror")
+            assert added.status_code == 400 and refusal in added.json()["error"], (offset, added.text)
+
+
+def test_a_comment_moves_its_issues_updated_at_forward(external_services: RunningExternalServices) -> None:
+    """A comment is activity on its issue, as on Linear: the issue's updatedAt moves to the comment's
+    creation when that is later, which is how a downloader walking issues by updatedAt meets the
+    issue again, and stays where it was for a comment dated before it."""
+    update = {
+        "comments": [
+            {"issue": "ENG-1", "user": "Thomas Baird", "body": "Reopening this.", "created_at": "mirror+00:00:00"},
+            {
+                "issue": "ENG-2",
+                "user": "Thomas Baird",
+                "body": "An older note.",
+                "created_at": "2026-03-19T10:00:00.000Z",
+            },
+        ]
+    }
+
+    added = _add_after(external_services, "linear", "mirror", update)
+
+    assert added.status_code == 200, added.text
+    ended = _control(external_services, "health")["step_ends"]["mirror"]["last_request_at"]
+    issues = _linear(external_services, "{ issues(orderBy: updatedAt) { nodes { identifier updatedAt } } }")
+    assert [(issue["identifier"], issue["updatedAt"]) for issue in issues.json()["data"]["issues"]["nodes"]] == [
+        ("ENG-1", ended),
+        ("ENG-2", _shifted_iso("2026-03-20T12:00:00.000Z")),
+    ]
 
 
 def test_client_counts_names_each_channels_newest_message_and_its_last_change(
