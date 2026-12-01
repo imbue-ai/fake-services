@@ -2309,6 +2309,8 @@ def test_changes_are_what_the_running_phase_did_to_the_stores(external_services:
 
     quiet = _control(external_services, "changes")
     assert (quiet["phase"], quiet["changes"], quiet["calls"]) == ("verification", {}, {})
+    # A served service the phase did not reach is still counted, at 0.
+    assert quiet["requests"] == {"slack": 0, "linear": 0, "google": 0}
     _slack_post(external_services, "chat.postMessage", channel=channel_id, text="Posted by a flow.")
     deleted = _slack_post(external_services, "chat.delete", channel=channel_id, ts=agent_post["ts"])
     assert deleted["ok"], deleted
@@ -2340,8 +2342,11 @@ def test_changes_are_what_the_running_phase_did_to_the_stores(external_services:
         "POST slack.com/api/chat.delete": 1,
         "POST gmail.googleapis.com/gmail/v1/users/me/messages/{}/modify".format(message_id): 1,
     }
+    # Unlike the calls, the requests count the reads too.
+    assert answer["requests"] == {"slack": 3, "linear": 0, "google": 1}
     previous = answer["previous_phase"]
     assert (previous["phase"], previous["calls"]) == ("agent", {"POST slack.com/api/chat.postMessage": 1})
+    assert previous["requests"] == {"slack": 2, "linear": 0, "google": 0}
     # A keyed record is how a check finds what a new one refers to: a seeded thread's id, a dm's channel.
     keyed = answer["keyed"]
     assert "invoice-question" in {message["seed_key"] for message in keyed["google"]["google.messages"]}
