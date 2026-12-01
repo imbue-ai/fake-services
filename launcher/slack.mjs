@@ -1,10 +1,12 @@
 // The fake Slack: @emulators/slack's app and store, with what a trial needs on top. Messages, threads,
 // direct messages and ids are inserted straight into the store, so they read the same in every trial;
 // channels, direct messages and users are dated, and channels peopled, from the seed's messages
-// (settle()); Slack methods answer GET; conversations.history takes oldest/latest/inclusive;
+// (settle()); an update may edit or delete a held message and rename, archive or thin a held channel
+// (changeChannel(), deleteMessage()); Slack methods answer GET; conversations.history takes oldest/latest/inclusive;
 // search.messages and search.all read the live store; users.conversations is conversations.list
 // narrowed to a user's memberships; a permalink names the workspace's own domain; a member has a
-// direct message with themselves. See launcher.mjs for the interface this module exports.
+// direct message with themselves; a channel is served with the names it had before. See
+// launcher.mjs for the interface this module exports.
 import crypto from "node:crypto";
 import { Hono, Store, WebhookDispatcher, authMiddleware, cors, createApiErrorHandler, createErrorHandler } from "@emulators/core";
 import { getSlackStore, seedFromConfig, slackPlugin } from "@emulators/slack";
@@ -74,6 +76,10 @@ export const limits = {
 const unknownMethod = (status) => Response.json({ ok: false, error: "unknown_method" }, { status });
 // Stable ids: an id derived from the name survives a re-seed and reads the same in every trial.
 const slackId = (prefix, text) => prefix + crypto.createHash("sha1").update(text).digest("hex").slice(0, 10).toUpperCase();
+// What Slack leaves in place of a deleted thread parent: its text, subtype and poster.
+const TOMBSTONE = "tombstone";
+const TOMBSTONE_TEXT = "This message was deleted.";
+const SLACKBOT = "USLACKBOT";
 const isPage = (res) => (res.headers.get("content-type") ?? "").includes("text/html");
 async function answerOf(res) {
   try {
@@ -115,7 +121,8 @@ export function create(seed, clock) {
   //   message, else at the earliest message; their last activity is their latest message.
   //   A channel or user that was there before keeps its dates. Reading a public channel needs no
   //   membership, as with a Slack user token, so membership changes what a channel lists, not who
-  //   may read it.
+  //   may read it. A member an update's `left` named stays out, whatever they posted before, until
+  //   `members` names them again; a tombstone's USLACKBOT is nobody's member.
   function settle(newConversations, newUsers, statedMembers) {
     const messages = ss.messages.all().sort(byTs);
     const floor = messages[0] ? isoOfTs(messages[0].ts) : clock.anchor;
@@ -123,7 +130,9 @@ export function create(seed, clock) {
     for (const ch of ss.channels.all()) {
       const posted = messages.filter((m) => m.channel_id === ch.channel_id);
       const named = statedMembers.get(ch.channel_id) ?? [];
-      const members = [...new Set([...ch.members, ...named, ...posted.map((m) => m.user)])];
+      const left = new Set(ch.left ?? []);
+      const posters = posted.filter((m) => m.subtype !== TOMBSTONE).map((m) => m.user);
+      const members = [...new Set([...ch.members, ...named, ...posters])].filter((id) => !left.has(id));
       const stated = newConversations.get(ch.channel_id);
       const creator = stated ? posted[0]?.user ?? named[0] ?? ss.users.all()[0]?.user_id ?? null : ch.creator;
       const created = stated ? clock.iso(stated.created) ?? (posted[0] ? isoOfTs(posted[0].ts) : floor) : ch.created_at;
@@ -208,6 +217,91 @@ export function create(seed, clock) {
     }
   }
 
+  // A message Slack would post itself, from the channel's creator (the first seeded user when the
+  // channel has none), at the instant the entry states, which no message of the channel may hold.
+  function systemMessage(rec, what, key, stamp, fields) {
+    const ts = clock.slackTs(stamp);
+    if (ss.messages.all().some((m) => m.channel_id === rec.channel_id && m.ts === ts)) throw new Error(`slack ${what}.${key} ${stamp} is the ts of a message the channel holds`);
+    const actor = rec.creator ?? ss.users.all()[0].user_id;
+    ss.messages.insert({ ts, channel_id: rec.channel_id, user: actor, type: "message", reply_count: 0, reply_users: [], reactions: [], ...fields(actor) });
+  }
+  const CHANNEL_CHANGE_KEYS = ["left", "renamed_to", "renamed_ts", "archived_ts"];
+  // A held channel listed again may change shape, as a held message may be edited: `left` names
+  // members who left (and post in it no more until `members` names them again), `renamed_to` with
+  // `renamed_ts` renames it and keeps its id, `archived_ts` archives it after its last message. Each
+  // leaves what Slack leaves: a channel_name message for a rename and a channel_archive one for an
+  // archive (group_name and group_archive in a private channel, as the package's own methods post
+  // them), nothing for a leave, which Slack's sidebar counts leave out too. An archived channel
+  // takes nothing more, and a rename or an archive is an update's alone.
+  function changeChannel(c, rec, changes) {
+    const what = `channel ${c.name}`;
+    if (rec.is_archived && CHANNEL_CHANGE_KEYS.concat("members").some((key) => c[key] !== undefined)) throw new Error(`slack ${what} is archived and takes no change`);
+    if (c.id != null && c.id !== rec.channel_id) throw new Error(`slack ${what} is held under id ${rec.channel_id}, which never changes, and states ${c.id}`);
+    const joining = memberIds(what, c.members ?? []);
+    if (c.left !== undefined) {
+      if (!Array.isArray(c.left)) throw new Error(`slack ${what}.left must be an array of user names`);
+      const leaving = memberIds(`${what}.left`, c.left);
+      for (const [index, id] of leaving.entries()) {
+        if (!rec.members.includes(id)) throw new Error(`slack ${what}.left names ${c.left[index]}, who is no member of it`);
+        if (joining.includes(id)) throw new Error(`slack ${what} names ${c.left[index]} in both members and left`);
+      }
+      const members = rec.members.filter((id) => !leaving.includes(id));
+      if (!members.length) throw new Error(`slack ${what}.left would leave it with no member`);
+      rec = ss.channels.update(rec.id, { members, num_members: members.length, left: [...new Set([...(rec.left ?? []), ...leaving])] });
+      changes.slack_departures += leaving.length;
+    }
+    if (joining.length && rec.left?.length) rec = ss.channels.update(rec.id, { left: rec.left.filter((id) => !joining.includes(id)) });
+    if (c.renamed_to !== undefined || c.renamed_ts !== undefined) {
+      if (typeof c.renamed_to !== "string" || !c.renamed_to || c.renamed_ts == null) throw new Error(`slack ${what} is renamed by renamed_to and renamed_ts together`);
+      if (c.renamed_to === c.name) throw new Error(`slack ${what} is renamed to its own name`);
+      if (namedChannel(c.renamed_to) || dmOfKey(c.renamed_to) || ss.channels.all().some((ch) => isDm(ch) && ch.name === c.renamed_to)) throw new Error(`slack ${what} is renamed to ${c.renamed_to}, which names a conversation the fake holds`);
+      const subtype = rec.is_private ? "group_name" : "channel_name";
+      systemMessage(rec, what, "renamed_ts", c.renamed_ts, (actor) => ({ subtype, text: `<@${actor}> has renamed the channel from "${c.name}" to "${c.renamed_to}"`, old_name: c.name, name: c.renamed_to }));
+      rec = ss.channels.update(rec.id, { name: c.renamed_to, previous_names: [c.name, ...(rec.previous_names ?? [])] });
+      changes.slack_renames++;
+    }
+    if (c.archived_ts != null) {
+      const archivedTs = clock.slackTs(c.archived_ts);
+      if (ss.messages.all().some((m) => m.channel_id === rec.channel_id && Number(m.ts) >= Number(archivedTs))) throw new Error(`slack ${what} is archived at ${c.archived_ts}, no later than its last message`);
+      const subtype = rec.is_private ? "group_archive" : "channel_archive";
+      systemMessage(rec, what, "archived_ts", c.archived_ts, (actor) => ({ subtype, text: `<@${actor}> has archived the channel` }));
+      ss.channels.update(rec.id, { is_archived: true });
+      changes.slack_archives++;
+    }
+  }
+  // A deletion is `{channel, ts, deleted_ts}` and nothing of a message's own. A deleted reply leaves
+  // its thread, whose parent's reply_count, reply_users and latest_reply follow (a parent with no
+  // reply left heads no thread, and a tombstone with no reply left is gone); a deleted top-level
+  // message with no replies is gone; one with replies is left as Slack leaves it, a tombstone from
+  // USLACKBOT heading the thread it had. The channel's last change moves to deleted_ts, which
+  // client.counts serves as `updated`.
+  function deleteMessage(m, ch) {
+    const what = `slack message ${m.channel}/${m.ts}`;
+    for (const key of ["user", "text", "thread_ts", "edited_ts"]) if (m[key] !== undefined) throw new Error(`${what} states deleted_ts and ${key}; a deletion states channel, ts and deleted_ts alone`);
+    const ts = clock.slackTs(m.ts);
+    const held = ss.messages.all().find((x) => x.channel_id === ch.channel_id && x.ts === ts);
+    if (!held) throw new Error(`${what} states deleted_ts, and the fake holds no such message to delete`);
+    if (held.subtype === TOMBSTONE) throw new Error(`${what} was deleted already`);
+    const deletedTs = clock.slackTs(m.deleted_ts);
+    if (Number(deletedTs) <= Number(ts)) throw new Error(`${what} is deleted at ${m.deleted_ts}, no later than it was posted`);
+    const repliesTo = (parentTs) => ss.messages.all().filter((x) => x.channel_id === ch.channel_id && x.thread_ts === parentTs && x.ts !== parentTs);
+    if (held.thread_ts && held.thread_ts !== ts) {
+      ss.messages.delete(held.id);
+      const parent = ss.messages.all().find((x) => x.channel_id === ch.channel_id && x.ts === held.thread_ts);
+      const rest = repliesTo(held.thread_ts);
+      if (!rest.length && parent.subtype === TOMBSTONE) ss.messages.delete(parent.id);
+      else
+        ss.messages.update(
+          parent.id,
+          rest.length
+            ? { reply_count: rest.length, reply_users: [...new Set(rest.map((r) => r.user))], latest_reply: rest.map((r) => r.ts).reduce(newerTs) }
+            : { reply_count: 0, reply_users: [], latest_reply: undefined, thread_ts: undefined },
+        );
+    } else if (repliesTo(ts).length) ss.messages.update(held.id, { subtype: TOMBSTONE, text: TOMBSTONE_TEXT, user: SLACKBOT, edited: undefined });
+    else ss.messages.delete(held.id);
+    ss.channels.update(ch.id, { last_change_ts: newerTs(ch.last_change_ts, deletedTs) });
+  }
+
   function add(cfg) {
     const dms = cfg.dms ?? [];
     const dmKeys = new Set(dms.map((d) => d.key));
@@ -238,10 +332,20 @@ export function create(seed, clock) {
           ss.channels.update(ch.id, { members: ch.members.map((m) => (m === old ? id : m)), creator: ch.creator === old ? id : ch.creator });
       for (const t of ss.tokens.all()) if (t.user_id === old) ss.tokens.update(t.id, { user_id: id });
     }
+    // A channel's id is derived from its name when it is made, and is its own from then on: a held
+    // channel keeps it through a rename, and an entry stating another is a mistake.
+    const changes = { slack_deletions: 0, slack_renames: 0, slack_archives: 0, slack_departures: 0 };
     for (const c of cfg.channels ?? []) {
       const rec = namedChannel(c.name);
-      const id = c.id ?? slackId("C", c.name);
-      if (rec.channel_id !== id) ss.channels.update(rec.id, { channel_id: id });
+      if (!rec) throw new Error(`slack channel ${c.name} was renamed away by an earlier entry of this file`);
+      if (newChannelNames.includes(c.name)) {
+        const stated = CHANNEL_CHANGE_KEYS.find((key) => c[key] !== undefined);
+        if (stated) throw new Error(`slack channel ${c.name} states ${stated}, and the fake holds no such channel to change`);
+        const id = c.id ?? slackId("C", c.name);
+        const holder = ss.channels.findOneBy("channel_id", id);
+        if (holder && holder.id !== rec.id) throw new Error(`slack channel ${c.name} takes the id ${id} of channel ${holder.name}; a channel renamed away from this name kept it, so state another id`);
+        if (rec.channel_id !== id) ss.channels.update(rec.id, { channel_id: id });
+      } else changeChannel(c, rec, changes);
     }
     // What a message names its conversation by: a dm's key, a channel's name, or either's id.
     const conversation = (ref) => dmOfKey(ref) ?? namedChannel(ref) ?? ss.channels.findOneBy("channel_id", ref);
@@ -254,21 +358,30 @@ export function create(seed, clock) {
       rec.members = [];
       newConversations.set(rec.channel_id, (cfg.channels ?? []).find((c) => c.name === name));
     }
-    for (const c of cfg.channels ?? []) statedMembers.set(namedChannel(c.name).channel_id, memberIds(`channel ${c.name}`, c.members ?? []));
+    for (const c of cfg.channels ?? []) statedMembers.set(namedChannel(c.renamed_to ?? c.name).channel_id, memberIds(`channel ${c.name}`, c.members ?? []));
     placeDms(dms, newConversations, statedMembers);
     let n = 0;
     let edits = 0;
     for (const m of cfg.messages ?? []) {
       const ch = conversation(m.channel);
+      if (!ch) throw new Error(`slack message refers to unknown channel: ${m.channel}`);
+      if (ch.is_archived) throw new Error(`slack message ${m.channel}/${m.ts} is in an archived channel, which takes no message`);
+      if (m.deleted_ts != null) {
+        deleteMessage(m, ch);
+        changes.slack_deletions++;
+        continue;
+      }
       const uid = user(m.user);
-      if (!ch || !uid) throw new Error(`slack message refers to unknown channel/user: ${m.channel}/${m.user}`);
+      if (!uid) throw new Error(`slack message refers to unknown user: ${m.channel}/${m.user}`);
       if (isDm(ch) && !ch.members.includes(uid)) throw new Error(`slack message ${m.channel}/${m.ts} is from ${m.user}, who is no member of that dm`);
+      if ((ch.left ?? []).includes(uid)) throw new Error(`slack message ${m.channel}/${m.ts} is from ${m.user}, who left the channel`);
       const channel_id = ch.channel_id;
       const ts = clock.slackTs(m.ts);
       // A message the fake already holds is edited when the entry says when, and a repeat otherwise.
       const held = ss.messages.all().find((x) => x.channel_id === channel_id && x.ts === ts);
       if (held) {
         if (m.edited_ts == null) throw new Error(`slack message ${m.channel}/${m.ts} repeats a message the fake holds; an edit states edited_ts`);
+        if (held.subtype === TOMBSTONE) throw new Error(`slack message ${m.channel}/${m.ts} was deleted, and a deleted message is not edited`);
         const editedTs = clock.slackTs(m.edited_ts);
         if (Number(editedTs) <= Number(ts)) throw new Error(`slack message ${m.channel}/${m.ts} is edited at ${m.edited_ts}, no later than it was posted`);
         ss.messages.update(held.id, { text: m.text, edited: { user: uid, ts: editedTs } });
@@ -295,7 +408,7 @@ export function create(seed, clock) {
       n++;
     }
     settle(newConversations, newUsers, statedMembers);
-    return { slack_messages: n, slack_edits: edits };
+    return { slack_messages: n, slack_edits: edits, ...changes };
   }
 
   async function params(req) {
@@ -453,7 +566,8 @@ export function create(seed, clock) {
     const dir = p.sort_dir === "asc" ? 1 : -1;
     const byTime = (a, b) => dir * (Number(a.ts) - Number(b.ts));
     const order = p.sort === "timestamp" ? byTime : (a, b) => dir * (scoreOf(a) - scoreOf(b)) || -(Number(a.ts) - Number(b.ts));
-    const hits = ss.messages.all().filter((m) => visible.has(m.channel_id) && preds.every((f) => f(m))).sort(order);
+    // A tombstone's text is Slack's placeholder, which search never matches.
+    const hits = ss.messages.all().filter((m) => visible.has(m.channel_id) && m.subtype !== TOMBSTONE && preds.every((f) => f(m))).sort(order);
     const count = Math.min(Math.max(Number(p.count) || 20, 1), 100);
     const page = Math.min(Math.max(Number(p.page) || 1, 1), 100);
     const slice = hits.slice((page - 1) * count, page * count);
@@ -589,6 +703,25 @@ export function create(seed, clock) {
     for (const ch of nameless) ch.user = ss.channels.findOneBy("channel_id", ch.id)?.user;
     return Response.json(answer, { status: res.status });
   }
+  // Slack serves a channel with `previous_names`, the names it had before, empty for one never
+  // renamed and absent from an im or mpim; the package serves none. Newest first: Slack's
+  // documentation does not state the order.
+  async function withPreviousNames(res) {
+    const answer = await answerOf(res);
+    const held = (ch) => ss.channels.findOneBy("channel_id", ch?.id);
+    const channels = [answer?.channel, ...(answer?.channels ?? [])].filter((ch) => held(ch) && !isDm(held(ch)));
+    if (!channels.length) return res;
+    for (const ch of channels) ch.previous_names = held(ch).previous_names ?? [];
+    return Response.json(answer, { status: res.status });
+  }
+  // The package's conversations.rename keeps no earlier names, so the name a channel had before an
+  // ok rename is recorded here as an update's rename records it.
+  async function recordRename(res, held) {
+    const answer = await answerOf(res);
+    if (answer?.ok && held && answer.channel?.name !== held.name)
+      ss.channels.update(held.id, { previous_names: [held.name, ...(held.previous_names ?? [])] });
+    return res;
+  }
   // A request sent on with other parameters, in the encoding it came in: a JSON body's blocks and
   // attachments are lists, which a form carries as text.
   const withParams = (req, method, body) =>
@@ -603,7 +736,7 @@ export function create(seed, clock) {
       : asPost(req, method, body);
   // client.counts, the unpublished method the Slack client reads its sidebar from: one entry per
   // conversation the token's user is in, with the newest top-level message (latest), the moment the
-  // conversation last changed in any way (updated: a message, a reply or an edit), and the read mark,
+  // conversation last changed in any way (updated: a message, a reply, an edit or a deletion), and the read mark,
   // which here is the newest message since the fake's users read everything. A downloader that reads
   // it skips the conversations with nothing new instead of asking each one.
   async function clientCounts(req) {
@@ -620,7 +753,8 @@ export function create(seed, clock) {
     const row = (ch) => {
       const entry = byChannel.get(ch.channel_id) ?? { latest: null, updated: null };
       const latest = entry.latest ?? "0.000000";
-      return { id: ch.channel_id, last_read: latest, latest, updated: entry.updated ?? latest, history_invalid: "0.000000", mention_count: 0, has_unreads: false };
+      const changed = entry.updated ?? latest;
+      return { id: ch.channel_id, last_read: latest, latest, updated: ch.last_change_ts ? newerTs(ch.last_change_ts, changed) : changed, history_invalid: "0.000000", mention_count: 0, has_unreads: false };
     };
     const mine = ss.channels.all().filter((ch) => ch.members.includes(auth.user_id) && !ch.is_archived);
     return Response.json({
@@ -639,16 +773,20 @@ export function create(seed, clock) {
     const p = await params(req);
     if (method === "client.counts") return clientCounts(req);
     if (method === "search.messages" || method === "search.all") return search(req, p, method);
-    if (method === "users.conversations") return withImUser(await userConversations(req, p));
+    if (method === "users.conversations") return withPreviousNames(await withImUser(await userConversations(req, p)));
     if (method === "conversations.history" && (p.oldest || p.latest)) return history(req, p);
     const own = await ownImParams(req, url, method, p);
+    const renaming = method === "conversations.rename" ? ss.channels.findOneBy("channel_id", p.channel) : null;
+    const held = renaming && { id: renaming.id, name: renaming.name, previous_names: renaming.previous_names };
     const res = await (own ? withParams(req, method, own) : req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
     if (method in USER_ANSWERS) return withUpdated(res, USER_ANSWERS[method]);
     if (method === "chat.getPermalink") return withPermalink(res, p);
     if (method === "conversations.history") return withLatestReplies(res, p.channel);
     if (method === "conversations.replies") return withParentFirst(res, p.channel, p.ts);
     if (method === "chat.postMessage") await markThreadParent(res);
-    if (method === "conversations.info" || method === "conversations.list" || method === "conversations.open") return withImUser(res);
+    if (method === "conversations.info" || method === "conversations.list") return withPreviousNames(await withImUser(res));
+    if (method === "conversations.rename") return withPreviousNames(await recordRename(res, held));
+    if (method === "conversations.open") return withImUser(res);
     return res;
   }
   async function route(req, url) {
