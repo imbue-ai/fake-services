@@ -713,6 +713,14 @@ export function create(seed, clock) {
     for (const ch of channels) ch.previous_names = held(ch).previous_names ?? [];
     return Response.json(answer, { status: res.status });
   }
+  // The package's conversations.rename keeps no earlier names, so the name a channel had before an
+  // ok rename is recorded here as an update's rename records it.
+  async function recordRename(res, held) {
+    const answer = await answerOf(res);
+    if (answer?.ok && held && answer.channel?.name !== held.name)
+      ss.channels.update(held.id, { previous_names: [held.name, ...(held.previous_names ?? [])] });
+    return res;
+  }
   // A request sent on with other parameters, in the encoding it came in: a JSON body's blocks and
   // attachments are lists, which a form carries as text.
   const withParams = (req, method, body) =>
@@ -767,13 +775,16 @@ export function create(seed, clock) {
     if (method === "users.conversations") return withPreviousNames(await withImUser(await userConversations(req, p)));
     if (method === "conversations.history" && (p.oldest || p.latest)) return history(req, p);
     const own = await ownImParams(req, url, method, p);
-    const res = await (own ? withParams(req, method, own) : req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
+    const renaming = method === "conversations.rename" ? ss.channels.findOneBy("channel_id", p.channel) : null;
+    const held = renaming && { id: renaming.id, name: renaming.name, previous_names: renaming.previous_names };
+    const res =await (own ? withParams(req, method, own) : req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
     if (method in USER_ANSWERS) return withUpdated(res, USER_ANSWERS[method]);
     if (method === "chat.getPermalink") return withPermalink(res, p);
     if (method === "conversations.history") return withLatestReplies(res, p.channel);
     if (method === "conversations.replies") return withParentFirst(res, p.channel, p.ts);
     if (method === "chat.postMessage") await markThreadParent(res);
     if (method === "conversations.info" || method === "conversations.list") return withPreviousNames(await withImUser(res));
+    if (method === "conversations.rename") return withPreviousNames(await recordRename(res, held));
     if (method === "conversations.open") return withImUser(res);
     return res;
   }

@@ -1492,6 +1492,21 @@ def test_a_renamed_channel_is_served_with_its_previous_names_newest_first(
     }
 
 
+def test_a_channel_renamed_through_the_api_is_served_with_its_previous_names(
+    external_services: RunningExternalServices,
+) -> None:
+    """conversations.rename records the name a channel had, as an update's rename does; a refused
+    rename records nothing."""
+    created = _slack(external_services, "conversations.create", name="drafts")["channel"]
+    renamed = _slack(external_services, "conversations.rename", channel=created["id"], name="drafts-2")
+    assert (renamed["channel"]["name"], renamed["channel"]["previous_names"]) == ("drafts-2", ["drafts"])
+    assert _slack(external_services, "conversations.rename", channel=created["id"], name="eng-oncall")["ok"] is False
+    _slack(external_services, "conversations.rename", channel=created["id"], name="drafts-3")
+
+    info = _slack(external_services, "conversations.info", channel=created["id"])["channel"]
+    assert (info["name"], info["previous_names"]) == ("drafts-3", ["drafts-2", "drafts"])
+
+
 def test_the_checks_and_the_launcher_read_a_null_channel_change_or_deletion_alike(
     external_services: RunningExternalServices,
 ) -> None:
