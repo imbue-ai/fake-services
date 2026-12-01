@@ -134,8 +134,15 @@ const SEED_SYSTEM_LABELS = new Set(["INBOX", "SENT", "UNREAD", "STARRED", "IMPOR
 // update's messages in date order, after everything the fake already held.
 const HISTORY_BASE = 1000000n;
 const OFFSET = /(Z|([+-])(\d{2}):(\d{2}))$/;
-// A UTC offset on its own, as `date_offset` states the Date header's offset of a relatively dated message.
-const OFFSET_ALONE = /^(Z|[+-]\d{2}:\d{2})$/;
+// A UTC offset on its own, as `date_offset` states the Date header's offset of a relatively dated
+// message, within what a real zone can be. external_services_google.py's build check refuses the same
+// values with the same words.
+const OFFSET_ALONE = /^(?:Z|[+-](\d{2}):(\d{2}))$/;
+const OFFSET_REFUSAL = "is not Z or a UTC offset such as +01:00 with hours up to 14 and minutes under 60";
+const isRealOffset = (text) => {
+  const m = OFFSET_ALONE.exec(text);
+  return m !== null && (m[1] === undefined || (Number(m[1]) <= 14 && Number(m[2]) < 60));
+};
 const offsetMinutesOf = (text) => (text === "Z" ? 0 : (text[0] === "-" ? -1 : 1) * (Number(text.slice(1, 3)) * 60 + Number(text.slice(4, 6))));
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -322,7 +329,7 @@ export function create({ app, store, gs, clock }) {
   // resolves against the step's end) carries none, so `date_offset` states it, UTC when left out.
   function dateOf(m, what) {
     if (clock.isRelative(m.date)) {
-      if (m.date_offset !== undefined && !OFFSET_ALONE.test(m.date_offset)) throw new Error(`gmail ${what} has a date_offset that is not Z or a UTC offset such as +01:00: ${m.date_offset}`);
+      if (m.date_offset !== undefined && !isRealOffset(m.date_offset)) throw new Error(`gmail ${what}.date_offset ${JSON.stringify(m.date_offset)} ${OFFSET_REFUSAL}`);
       return { internalMs: Date.parse(clock.iso(m.date)), offsetMinutes: offsetMinutesOf(m.date_offset ?? "Z") };
     }
     if (m.date_offset !== undefined) throw new Error(`gmail ${what} states a date_offset beside an absolute date, whose own offset is the Date header's`);

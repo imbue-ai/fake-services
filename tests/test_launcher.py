@@ -4,6 +4,7 @@ packages (`just minds-evals-external-services-install`)."""
 import base64
 import email
 import json
+import re
 import time
 from collections.abc import Callable
 from collections.abc import Iterator
@@ -941,6 +942,51 @@ def test_a_gmail_message_may_be_dated_relatively_with_its_offset_stated_apart(
         keys["relative-utc"],
     ]
     assert refused.status_code == 400 and "date_offset beside an absolute date" in refused.json()["error"]
+
+
+def test_the_build_check_and_the_fake_gmail_refuse_the_same_date_offsets(
+    external_services: RunningExternalServices,
+) -> None:
+    """A relatively dated message's `date_offset` is checked twice, at build and by the fake, and the
+    two agree on every value: an offset a real zone could have is taken by both, and one outside it
+    (or not an offset at all) is refused by both in the same words, before the fake would serve a Date
+    header with a malformed zone."""
+    service = service_named("google")
+    known = parse_service_seed(
+        service, external_services_fixture_text(EXTERNAL_SERVICES_SEED_FIXTURE, "google"), "seed"
+    ).known
+    refusal = "is not Z or a UTC offset such as +01:00 with hours up to 14 and minutes under 60"
+
+    for index, (offset, is_real) in enumerate(
+        (
+            ("Z", True),
+            ("+14:00", True),
+            ("-12:00", True),
+            ("+05:45", True),
+            ("+15:00", False),
+            ("-03:60", False),
+            ("+99:99", False),
+            ("PST", False),
+        )
+    ):
+        update = {
+            "messages": [
+                {
+                    **_PLACEABLE_EMAIL,
+                    "key": "offset-{}".format(index),
+                    "date": "mirror+00:00:00",
+                    "date_offset": offset,
+                }
+            ]
+        }
+        added = _add_after(external_services, "google", "mirror", update)
+        if is_real:
+            parse_service_update(service, json.dumps(update), known, "update", "mirror")
+            assert added.status_code == 200, (offset, added.text)
+        else:
+            with pytest.raises(TaskAuthoringError, match=re.escape(refusal)):
+                parse_service_update(service, json.dumps(update), known, "update", "mirror")
+            assert added.status_code == 400 and refusal in added.json()["error"], (offset, added.text)
 
 
 def test_a_comment_moves_its_issues_updated_at_forward(external_services: RunningExternalServices) -> None:
