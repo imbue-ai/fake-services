@@ -5,7 +5,8 @@
 // (changeChannel(), deleteMessage()); Slack methods answer GET; conversations.history takes oldest/latest/inclusive;
 // search.messages and search.all read the live store; users.conversations is conversations.list
 // narrowed to a user's memberships; a permalink names the workspace's own domain; a member has a
-// direct message with themselves. See launcher.mjs for the interface this module exports.
+// direct message with themselves; a channel is served with the names it had before. See
+// launcher.mjs for the interface this module exports.
 import crypto from "node:crypto";
 import { Hono, Store, WebhookDispatcher, authMiddleware, cors, createApiErrorHandler, createErrorHandler } from "@emulators/core";
 import { getSlackStore, seedFromConfig, slackPlugin } from "@emulators/slack";
@@ -256,7 +257,7 @@ export function create(seed, clock) {
       if (namedChannel(c.renamed_to) || dmOfKey(c.renamed_to) || ss.channels.all().some((ch) => isDm(ch) && ch.name === c.renamed_to)) throw new Error(`slack ${what} is renamed to ${c.renamed_to}, which names a conversation the fake holds`);
       const subtype = rec.is_private ? "group_name" : "channel_name";
       systemMessage(rec, what, "renamed_ts", c.renamed_ts, (actor) => ({ subtype, text: `<@${actor}> has renamed the channel from "${c.name}" to "${c.renamed_to}"`, old_name: c.name, name: c.renamed_to }));
-      rec = ss.channels.update(rec.id, { name: c.renamed_to });
+      rec = ss.channels.update(rec.id, { name: c.renamed_to, previous_names: [c.name, ...(rec.previous_names ?? [])] });
       changes.slack_renames++;
     }
     if (c.archived_ts != null) {
@@ -699,6 +700,17 @@ export function create(seed, clock) {
     for (const ch of nameless) ch.user = ss.channels.findOneBy("channel_id", ch.id)?.user;
     return Response.json(answer, { status: res.status });
   }
+  // Slack serves a channel with `previous_names`, the names it had before, empty for one never
+  // renamed and absent from an im or mpim; the package serves none. Newest first: Slack's
+  // documentation does not state the order.
+  async function withPreviousNames(res) {
+    const answer = await answerOf(res);
+    const held = (ch) => ss.channels.findOneBy("channel_id", ch?.id);
+    const channels = [answer?.channel, ...(answer?.channels ?? [])].filter((ch) => held(ch) && !isDm(held(ch)));
+    if (!channels.length) return res;
+    for (const ch of channels) ch.previous_names = held(ch).previous_names ?? [];
+    return Response.json(answer, { status: res.status });
+  }
   // A request sent on with other parameters, in the encoding it came in: a JSON body's blocks and
   // attachments are lists, which a form carries as text.
   const withParams = (req, method, body) =>
@@ -750,7 +762,7 @@ export function create(seed, clock) {
     const p = await params(req);
     if (method === "client.counts") return clientCounts(req);
     if (method === "search.messages" || method === "search.all") return search(req, p, method);
-    if (method === "users.conversations") return withImUser(await userConversations(req, p));
+    if (method === "users.conversations") return withPreviousNames(await withImUser(await userConversations(req, p)));
     if (method === "conversations.history" && (p.oldest || p.latest)) return history(req, p);
     const own = await ownImParams(req, url, method, p);
     const res = await (own ? withParams(req, method, own) : req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
@@ -759,7 +771,8 @@ export function create(seed, clock) {
     if (method === "conversations.history") return withLatestReplies(res, p.channel);
     if (method === "conversations.replies") return withParentFirst(res, p.channel, p.ts);
     if (method === "chat.postMessage") await markThreadParent(res);
-    if (method === "conversations.info" || method === "conversations.list" || method === "conversations.open") return withImUser(res);
+    if (method === "conversations.info" || method === "conversations.list") return withPreviousNames(await withImUser(res));
+    if (method === "conversations.open") return withImUser(res);
     return res;
   }
   async function route(req, url) {

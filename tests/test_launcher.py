@@ -1411,6 +1411,70 @@ def test_an_update_removes_the_members_a_channel_lists_as_left(external_services
     )
 
 
+def test_a_renamed_channel_is_served_with_its_previous_names_newest_first(
+    external_services: RunningExternalServices,
+) -> None:
+    """conversations.info, conversations.list and users.conversations serve a channel's earlier
+    names, an empty list for a channel never renamed, and none for a dm."""
+    channel_id = _channel_id(external_services, "eng-oncall")
+    dms = _dms(external_services)
+    assert _slack(external_services, "conversations.info", channel=channel_id)["channel"]["previous_names"] == []
+    known = _checked(
+        external_services,
+        _slack_seed_known(),
+        "mirror",
+        {"channels": [{"name": "eng-oncall", "renamed_to": "oncall", "renamed_ts": "mirror+00:00:00"}]},
+    )
+    _checked(
+        external_services,
+        known,
+        "mirror",
+        {"channels": [{"name": "oncall", "renamed_to": "on-call", "renamed_ts": "mirror+00:00:00.000001"}]},
+    )
+
+    info = _slack(external_services, "conversations.info", channel=channel_id)["channel"]
+    listed = _slack(external_services, "conversations.list")["channels"]
+    mine = _slack(external_services, "users.conversations", types="public_channel,im,mpim")["channels"]
+
+    assert (info["name"], info["previous_names"]) == ("on-call", ["oncall", "eng-oncall"])
+    assert {channel["name"]: channel["previous_names"] for channel in listed} == {
+        "announcements": [],
+        "on-call": ["oncall", "eng-oncall"],
+    }
+    assert {channel["id"]: channel.get("previous_names") for channel in mine} == {
+        channel_id: ["oncall", "eng-oncall"],
+        dms["im"]["id"]: None,
+        dms["mpim"]["id"]: None,
+    }
+
+
+def test_the_checks_and_the_launcher_read_a_null_channel_change_or_deletion_alike(
+    external_services: RunningExternalServices,
+) -> None:
+    """A change key that is present is stated whatever its value: a null `left`, `renamed_to` or
+    `renamed_ts` is refused, as is a null `archived_ts` on a channel nothing may change; a null
+    `archived_ts` on a held channel archives nothing, and a null `deleted_ts` deletes nothing."""
+    known = _slack_seed_known()
+    for change in ({"left": None}, {"renamed_to": None}, {"renamed_ts": None}):
+        _refused(external_services, known, "mirror", {"channels": [{"name": "eng-oncall", **change}]})
+    _refused(external_services, known, "mirror", {"channels": [{"name": "brand-new", "archived_ts": None}]})
+
+    _checked(
+        external_services,
+        known,
+        "mirror",
+        {
+            "channels": [{"name": "eng-oncall", "archived_ts": None}],
+            "messages": [{**_PLACEABLE_MESSAGE, "ts": "mirror+00:00:00", "deleted_ts": None}],
+        },
+    )
+
+    channel_id = _channel_id(external_services, "eng-oncall")
+    assert _slack(external_services, "conversations.info", channel=channel_id)["channel"]["is_archived"] is False
+    history = _slack(external_services, "conversations.history", channel=channel_id)["messages"]
+    assert any(message["text"] == _PLACEABLE_MESSAGE["text"] for message in history)
+
+
 def test_an_update_edits_an_issue_it_names_with_a_later_updated_at(external_services: RunningExternalServices) -> None:
     edit = {
         "issues": [
