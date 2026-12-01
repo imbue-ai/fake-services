@@ -1662,6 +1662,30 @@ def test_a_request_for_a_services_other_host_is_not_found_and_counted(
     ]
 
 
+def test_linear_serves_an_issues_label_ids_and_a_comments_issue_id_from_the_store(
+    external_services: RunningExternalServices,
+) -> None:
+    """A downloader that asks for ids rather than nested objects gets the same records: an issue's
+    `labelIds` are its labels' ids in their order, a comment's `issueId` is its issue's, and neither
+    is counted as a gap. The fake holds no comment threads, so a comment's `parentId` is null."""
+    answer = _linear(
+        external_services,
+        "{ issues { nodes { id identifier labelIds labels { nodes { id } } delegate { id } } } "
+        "comments { nodes { issueId parentId } } viewer { avatarUrl app } }",
+    )
+
+    assert answer.status_code == 200 and "errors" not in answer.json()
+    data = answer.json()["data"]
+    issues = {node["identifier"]: node for node in data["issues"]["nodes"]}
+    assert issues["ENG-1"]["labelIds"] == [label["id"] for label in issues["ENG-1"]["labels"]["nodes"]]
+    assert len(issues["ENG-1"]["labelIds"]) == 1
+    assert issues["ENG-2"]["labelIds"] == []
+    assert all(node["delegate"] is None for node in issues.values())
+    assert data["comments"]["nodes"] == [{"issueId": issues["ENG-2"]["id"], "parentId": None}]
+    assert data["viewer"] == {"avatarUrl": None, "app": False}
+    assert _control(external_services, "health")["unsupported_calls"] == {}
+
+
 def test_a_public_linear_field_or_argument_the_fake_lacks_is_answered_empty_and_counted(
     external_services: RunningExternalServices,
 ) -> None:
