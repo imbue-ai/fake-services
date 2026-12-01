@@ -777,7 +777,7 @@ export function create(seed, clock) {
     const own = await ownImParams(req, url, method, p);
     const renaming = method === "conversations.rename" ? ss.channels.findOneBy("channel_id", p.channel) : null;
     const held = renaming && { id: renaming.id, name: renaming.name, previous_names: renaming.previous_names };
-    const res =await (own ? withParams(req, method, own) : req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
+    const res = await (own ? withParams(req, method, own) : req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
     if (method in USER_ANSWERS) return withUpdated(res, USER_ANSWERS[method]);
     if (method === "chat.getPermalink") return withPermalink(res, p);
     if (method === "conversations.history") return withLatestReplies(res, p.channel);
