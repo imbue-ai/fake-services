@@ -19,3 +19,12 @@ launcher's tests.
 
   then record the commit here and run the launcher's tests, which check the fields the fake serves
   are still the schema's.
+
+  Neither the SDK schema nor Linear's live introspection tells whether a field exists: both leave
+  out fields the API still accepts. Send the live API a query that names the field, with `first: 1`
+  on a root such as `issues` (`issueSearch` errors as deprecated), and look for `Cannot query
+  field`; compare a candidate schema against what that accepts, not against introspection. Measured
+  2026-11-17: the SDK release at the commit above dropped about 650 fields, and of 110 of them
+  probed live only `Team.progressHistory` and `Team.currentProgress` were refused. The rest, among
+  them `Issue.summary`, `Project.identifier`, `Cycle.progressHistory` and `Comment.threadSummary`,
+  still validate against real Linear, and the fake refuses them as a known gap.
