@@ -271,7 +271,7 @@ export function create(seed, clock) {
   }
   // A deletion is `{channel, ts, deleted_ts}` and nothing of a message's own. A deleted reply leaves
   // its thread, whose parent's reply_count, reply_users and latest_reply follow (a parent with no
-  // reply left heads no thread); a deleted top-level message with no replies is gone; one with
+  // reply left heads no thread, and a tombstone with no reply left is gone); a deleted top-level message with no replies is gone; one with
   // replies is left as Slack leaves it, a tombstone from USLACKBOT heading the thread it had. The
   // channel's last change moves to deleted_ts, which client.counts serves as `updated`.
   function deleteMessage(m, ch) {
@@ -288,12 +288,14 @@ export function create(seed, clock) {
       ss.messages.delete(held.id);
       const parent = ss.messages.all().find((x) => x.channel_id === ch.channel_id && x.ts === held.thread_ts);
       const rest = repliesTo(held.thread_ts);
-      ss.messages.update(
-        parent.id,
-        rest.length
-          ? { reply_count: rest.length, reply_users: [...new Set(rest.map((r) => r.user))], latest_reply: rest.map((r) => r.ts).reduce(newerTs) }
-          : { reply_count: 0, reply_users: [], latest_reply: undefined, thread_ts: undefined },
-      );
+      if (!rest.length && parent.subtype === TOMBSTONE) ss.messages.delete(parent.id);
+      else
+        ss.messages.update(
+          parent.id,
+          rest.length
+            ? { reply_count: rest.length, reply_users: [...new Set(rest.map((r) => r.user))], latest_reply: rest.map((r) => r.ts).reduce(newerTs) }
+            : { reply_count: 0, reply_users: [], latest_reply: undefined, thread_ts: undefined },
+        );
     } else if (repliesTo(ts).length) ss.messages.update(held.id, { subtype: TOMBSTONE, text: TOMBSTONE_TEXT, user: SLACKBOT, edited: undefined });
     else ss.messages.delete(held.id);
     ss.channels.update(ch.id, { last_change_ts: newerTs(ch.last_change_ts, deletedTs) });

@@ -1182,6 +1182,50 @@ def test_an_update_deletes_a_message_it_names_with_deleted_ts(external_services:
     assert _control(external_services, "health")["counts"]["slack"]["messages"] == held_before - 2 + 1
 
 
+def test_a_tombstone_is_gone_once_its_last_reply_is_deleted(external_services: RunningExternalServices) -> None:
+    """A deleted parent with two replies is left as a tombstone; deleting both replies removes it, so
+    its ts answers conversations.history and conversations.replies as a ts that never held a message."""
+    channel_id = _channel_id(external_services, "eng-oncall")
+    root, reply = "1773900000.000000", "1773900600.000000"
+    known = _checked(
+        external_services,
+        _slack_seed_known(),
+        "mirror",
+        {
+            "messages": [
+                {
+                    "channel": "eng-oncall",
+                    "user": "claire",
+                    "ts": "mirror+00:00:00",
+                    "thread_ts": root,
+                    "text": "A second reply.",
+                },
+                {"channel": "eng-oncall", "ts": root, "deleted_ts": "mirror+00:00:00.000001"},
+            ]
+        },
+    )
+    history = _slack(external_services, "conversations.history", channel=channel_id)["messages"]
+    assert next(m for m in history if m["ts"] == _shifted(root))["subtype"] == "tombstone"
+
+    _checked(
+        external_services,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {"channel": "eng-oncall", "ts": reply, "deleted_ts": "mirror+00:00:00.000002"},
+                {"channel": "eng-oncall", "ts": "mirror+00:00:00", "deleted_ts": "mirror+00:00:00.000003"},
+            ]
+        },
+    )
+
+    history = _slack(external_services, "conversations.history", channel=channel_id)["messages"]
+    assert _shifted(root) not in {m["ts"] for m in history}
+    assert _slack(external_services, "conversations.replies", channel=channel_id, ts=_shifted(root)) == _slack(
+        external_services, "conversations.replies", channel=channel_id, ts="1700000000.000000"
+    )
+
+
 def test_an_update_renames_a_channel_which_keeps_its_id_under_its_new_name(
     external_services: RunningExternalServices,
 ) -> None:
