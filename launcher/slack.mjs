@@ -271,9 +271,10 @@ export function create(seed, clock) {
   }
   // A deletion is `{channel, ts, deleted_ts}` and nothing of a message's own. A deleted reply leaves
   // its thread, whose parent's reply_count, reply_users and latest_reply follow (a parent with no
-  // reply left heads no thread, and a tombstone with no reply left is gone); a deleted top-level message with no replies is gone; one with
-  // replies is left as Slack leaves it, a tombstone from USLACKBOT heading the thread it had. The
-  // channel's last change moves to deleted_ts, which client.counts serves as `updated`.
+  // reply left heads no thread, and a tombstone with no reply left is gone); a deleted top-level
+  // message with no replies is gone; one with replies is left as Slack leaves it, a tombstone from
+  // USLACKBOT heading the thread it had. The channel's last change moves to deleted_ts, which
+  // client.counts serves as `updated`.
   function deleteMessage(m, ch) {
     const what = `slack message ${m.channel}/${m.ts}`;
     for (const key of ["user", "text", "thread_ts", "edited_ts"]) if (m[key] !== undefined) throw new Error(`${what} states deleted_ts and ${key}; a deletion states channel, ts and deleted_ts alone`);
