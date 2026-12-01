@@ -5,7 +5,8 @@
 // (changeChannel(), deleteMessage()); Slack methods answer GET; conversations.history takes oldest/latest/inclusive;
 // search.messages and search.all read the live store; users.conversations is conversations.list
 // narrowed to a user's memberships; a permalink names the workspace's own domain; a member has a
-// direct message with themselves. See launcher.mjs for the interface this module exports.
+// direct message with themselves; a channel is served with the names it had before. See
+// launcher.mjs for the interface this module exports.
 import crypto from "node:crypto";
 import { Hono, Store, WebhookDispatcher, authMiddleware, cors, createApiErrorHandler, createErrorHandler } from "@emulators/core";
 import { getSlackStore, seedFromConfig, slackPlugin } from "@emulators/slack";
@@ -256,7 +257,7 @@ export function create(seed, clock) {
       if (namedChannel(c.renamed_to) || dmOfKey(c.renamed_to) || ss.channels.all().some((ch) => isDm(ch) && ch.name === c.renamed_to)) throw new Error(`slack ${what} is renamed to ${c.renamed_to}, which names a conversation the fake holds`);
       const subtype = rec.is_private ? "group_name" : "channel_name";
       systemMessage(rec, what, "renamed_ts", c.renamed_ts, (actor) => ({ subtype, text: `<@${actor}> has renamed the channel from "${c.name}" to "${c.renamed_to}"`, old_name: c.name, name: c.renamed_to }));
-      rec = ss.channels.update(rec.id, { name: c.renamed_to });
+      rec = ss.channels.update(rec.id, { name: c.renamed_to, previous_names: [c.name, ...(rec.previous_names ?? [])] });
       changes.slack_renames++;
     }
     if (c.archived_ts != null) {
@@ -270,9 +271,10 @@ export function create(seed, clock) {
   }
   // A deletion is `{channel, ts, deleted_ts}` and nothing of a message's own. A deleted reply leaves
   // its thread, whose parent's reply_count, reply_users and latest_reply follow (a parent with no
-  // reply left heads no thread); a deleted top-level message with no replies is gone; one with
-  // replies is left as Slack leaves it, a tombstone from USLACKBOT heading the thread it had. The
-  // channel's last change moves to deleted_ts, which client.counts serves as `updated`.
+  // reply left heads no thread, and a tombstone with no reply left is gone); a deleted top-level
+  // message with no replies is gone; one with replies is left as Slack leaves it, a tombstone from
+  // USLACKBOT heading the thread it had. The channel's last change moves to deleted_ts, which
+  // client.counts serves as `updated`.
   function deleteMessage(m, ch) {
     const what = `slack message ${m.channel}/${m.ts}`;
     for (const key of ["user", "text", "thread_ts", "edited_ts"]) if (m[key] !== undefined) throw new Error(`${what} states deleted_ts and ${key}; a deletion states channel, ts and deleted_ts alone`);
@@ -287,12 +289,14 @@ export function create(seed, clock) {
       ss.messages.delete(held.id);
       const parent = ss.messages.all().find((x) => x.channel_id === ch.channel_id && x.ts === held.thread_ts);
       const rest = repliesTo(held.thread_ts);
-      ss.messages.update(
-        parent.id,
-        rest.length
-          ? { reply_count: rest.length, reply_users: [...new Set(rest.map((r) => r.user))], latest_reply: rest.map((r) => r.ts).reduce(newerTs) }
-          : { reply_count: 0, reply_users: [], latest_reply: undefined, thread_ts: undefined },
-      );
+      if (!rest.length && parent.subtype === TOMBSTONE) ss.messages.delete(parent.id);
+      else
+        ss.messages.update(
+          parent.id,
+          rest.length
+            ? { reply_count: rest.length, reply_users: [...new Set(rest.map((r) => r.user))], latest_reply: rest.map((r) => r.ts).reduce(newerTs) }
+            : { reply_count: 0, reply_users: [], latest_reply: undefined, thread_ts: undefined },
+        );
     } else if (repliesTo(ts).length) ss.messages.update(held.id, { subtype: TOMBSTONE, text: TOMBSTONE_TEXT, user: SLACKBOT, edited: undefined });
     else ss.messages.delete(held.id);
     ss.channels.update(ch.id, { last_change_ts: newerTs(ch.last_change_ts, deletedTs) });
@@ -699,6 +703,25 @@ export function create(seed, clock) {
     for (const ch of nameless) ch.user = ss.channels.findOneBy("channel_id", ch.id)?.user;
     return Response.json(answer, { status: res.status });
   }
+  // Slack serves a channel with `previous_names`, the names it had before, empty for one never
+  // renamed and absent from an im or mpim; the package serves none. Newest first: Slack's
+  // documentation does not state the order.
+  async function withPreviousNames(res) {
+    const answer = await answerOf(res);
+    const held = (ch) => ss.channels.findOneBy("channel_id", ch?.id);
+    const channels = [answer?.channel, ...(answer?.channels ?? [])].filter((ch) => held(ch) && !isDm(held(ch)));
+    if (!channels.length) return res;
+    for (const ch of channels) ch.previous_names = held(ch).previous_names ?? [];
+    return Response.json(answer, { status: res.status });
+  }
+  // The package's conversations.rename keeps no earlier names, so the name a channel had before an
+  // ok rename is recorded here as an update's rename records it.
+  async function recordRename(res, held) {
+    const answer = await answerOf(res);
+    if (answer?.ok && held && answer.channel?.name !== held.name)
+      ss.channels.update(held.id, { previous_names: [held.name, ...(held.previous_names ?? [])] });
+    return res;
+  }
   // A request sent on with other parameters, in the encoding it came in: a JSON body's blocks and
   // attachments are lists, which a form carries as text.
   const withParams = (req, method, body) =>
@@ -750,16 +773,20 @@ export function create(seed, clock) {
     const p = await params(req);
     if (method === "client.counts") return clientCounts(req);
     if (method === "search.messages" || method === "search.all") return search(req, p, method);
-    if (method === "users.conversations") return withImUser(await userConversations(req, p));
+    if (method === "users.conversations") return withPreviousNames(await withImUser(await userConversations(req, p)));
     if (method === "conversations.history" && (p.oldest || p.latest)) return history(req, p);
     const own = await ownImParams(req, url, method, p);
+    const renaming = method === "conversations.rename" ? ss.channels.findOneBy("channel_id", p.channel) : null;
+    const held = renaming && { id: renaming.id, name: renaming.name, previous_names: renaming.previous_names };
     const res = await (own ? withParams(req, method, own) : req.method === "GET" ? asPost(req, method, Object.fromEntries(url.searchParams)) : app.fetch(req));
     if (method in USER_ANSWERS) return withUpdated(res, USER_ANSWERS[method]);
     if (method === "chat.getPermalink") return withPermalink(res, p);
     if (method === "conversations.history") return withLatestReplies(res, p.channel);
     if (method === "conversations.replies") return withParentFirst(res, p.channel, p.ts);
     if (method === "chat.postMessage") await markThreadParent(res);
-    if (method === "conversations.info" || method === "conversations.list" || method === "conversations.open") return withImUser(res);
+    if (method === "conversations.info" || method === "conversations.list") return withPreviousNames(await withImUser(res));
+    if (method === "conversations.rename") return withPreviousNames(await recordRename(res, held));
+    if (method === "conversations.open") return withImUser(res);
     return res;
   }
   async function route(req, url) {
