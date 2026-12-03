@@ -81,6 +81,13 @@ other URL is passed on untouched. A host is matched whatever its case, over http
 without its default port; the value of an option that takes one (a body, a header) is never read as a
 URL.
 
+latchkey 3.28 and later keep curl's arguments off the command line: they run it as
+`curl [-q] --config /dev/fd/3`, with the arguments in that config file. The shim routes such an
+invocation the same way. It rewrites the file's `url` line, adds the header as a line of its own, and
+runs the named curl with `[-q] --config /dev/fd/3` and the new file as that descriptor, so nothing
+reaches a command line here either. A `url` line it cannot read (one holding an escaped `"` or `\`)
+fails the request with status 2 rather than letting it reach the real host.
+
 The launcher reads `X-Forwarded-Host` to tell a service's API hosts from its other hosts: a request
 for a Slack file download (`files.slack.com`) or a Linear upload (`uploads.linear.app`) reaches the
 fake and is answered as not found, and counted as an unsupported call under `<service>:host:<host>`.
