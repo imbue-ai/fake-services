@@ -258,3 +258,62 @@ def test_with_neither_file_the_shim_passes_through_to_the_systems_curl(tmp_path:
 
     assert _run_shim(shim_path, ["https://slack.com/api/auth.test"], first_path_dir=tmp_path / "bin") == 0
     assert recorded_path.read_text().splitlines() == ["https://slack.com/api/auth.test"]
+
+
+def _write_config_recording_program(program_path: Path) -> tuple[Path, Path]:
+    """A stand-in curl that records its arguments, and the config file it inherits as descriptor 3."""
+    recorded_path = program_path.parent / "{}.recorded".format(program_path.name)
+    config_path = program_path.parent / "{}.config".format(program_path.name)
+    program_path.parent.mkdir(parents=True, exist_ok=True)
+    program_path.write_text(
+        "#!/bin/bash\nprintf '%s\\n' \"$@\" > {}\ncat /dev/fd/3 > {}\n".format(
+            shlex.quote(str(recorded_path)), shlex.quote(str(config_path))
+        )
+    )
+    program_path.chmod(0o755)
+    return recorded_path, config_path
+
+
+# What latchkey 3.28 and later write for `latchkey curl -sS -H 'X-A: 1' <url>`: every value quoted.
+_LATCHKEY_CONFIG = '-sS\n-H "Authorization: Bearer a \\"quoted\\" token"\n-H "X-A: 1"\nurl = "{}"\n'
+
+
+@pytest.mark.parametrize("leading", [[], ["-q"]])
+def test_a_config_file_from_latchkey_is_routed_like_a_command_line(tmp_path: Path, leading: list[str]) -> None:
+    recorded_path, config_path = _write_config_recording_program(tmp_path / "router")
+    shim_path = _install_shim(tmp_path, routes=_ALL_ROUTES, router_line=str(tmp_path / "router"))
+    given = tmp_path / "given.config"
+    given.write_text(_LATCHKEY_CONFIG.format("https://API.linear.app:443/graphql?x=1"))
+
+    return_code = _run_shim(shim_path, [*leading, "--config", str(given)])
+
+    assert return_code == 0
+    assert recorded_path.read_text().splitlines() == [*leading, "--config", "/dev/fd/3"]
+    assert config_path.read_text().splitlines() == [
+        "-sS",
+        '-H "Authorization: Bearer a \\"quoted\\" token"',
+        '-H "X-A: 1"',
+        'url = "http://127.0.0.1:4402/graphql?x=1"',
+        '--header "X-Forwarded-Host: api.linear.app"',
+    ]
+
+
+def test_a_config_file_for_another_host_is_passed_on_unchanged(tmp_path: Path) -> None:
+    recorded_path, config_path = _write_config_recording_program(tmp_path / "router")
+    shim_path = _install_shim(tmp_path, routes=_ALL_ROUTES, router_line=str(tmp_path / "router"))
+    given = tmp_path / "given.config"
+    given.write_text(_LATCHKEY_CONFIG.format("https://example.com/"))
+
+    assert _run_shim(shim_path, ["--config", str(given)]) == 0
+    assert recorded_path.read_text().splitlines() == ["--config", "/dev/fd/3"]
+    assert config_path.read_text() == given.read_text()
+
+
+def test_a_config_url_the_shim_cannot_read_is_refused_rather_than_sent(tmp_path: Path) -> None:
+    recorded_path, _ = _write_config_recording_program(tmp_path / "router")
+    shim_path = _install_shim(tmp_path, routes=_ALL_ROUTES, router_line=str(tmp_path / "router"))
+    given = tmp_path / "given.config"
+    given.write_text(_LATCHKEY_CONFIG.format('https://api.linear.app/\\"x'))
+
+    assert _run_shim(shim_path, ["--config", str(given)]) == 2
+    assert not recorded_path.exists()
