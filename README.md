@@ -140,6 +140,19 @@ instant is still in the future is refused with a 409 and how long to wait. A Lin
 identifier the fake holds and whose `updated_at` is relative edits that issue rather than repeating
 it.
 
+An update may also change what the fake holds, the way the real service changes between two reads:
+
+- Slack: a message entry with `deleted_ts` (and only `channel` and `ts` besides) deletes that
+  message; a deleted reply leaves its thread, and a deleted thread parent with replies is left as
+  Slack leaves it, a tombstone. A held channel listed again may name members who `left`, be renamed
+  with `renamed_to` and `renamed_ts` (keeping its id, and served with its `previous_names`), or be
+  archived with `archived_ts`; a rename and an archive post the message Slack posts for them.
+- Gmail: a message's `date` may be relative, with its UTC offset given apart as `date_offset`.
+- Linear: a comment moves its issue's `updatedAt` forward to the comment's creation when that is
+  later, as Linear does.
+
+The header of each service module says exactly what each key does and what is refused.
+
 ## Time
 
 Timestamps in the files are absolute. With `"time_shift": "none"`, the default, every one is served
@@ -206,7 +219,7 @@ unknown path there.
 |---|---|
 | `GET /_control/health` | `{ok, shift_ms, start_at, last_request_at, step_ends, rate_limits, faults, faulted, services, counts, unsupported_calls, rate_limited, phase, phases}`: the record counts and requests per service, the totals by key, and per phase the counts of the requests made in it alone. |
 | `GET /_control/state` | The stores of the served services, every token redacted, with the health's counts. |
-| `GET /_control/changes` | What the running phase did to the stores: per service and collection the records added, changed and removed since the phase was marked, and the phase's requests other than GET by `<METHOD> <host><path>`. |
+| `GET /_control/changes` | What the running phase did to the stores: per service and collection the records added, changed and removed since the phase was marked, the phase's requests other than GET by `<METHOD> <host><path>`, and every request of the phase by service. |
 | `GET /_control/log` | The access log so far, as a JSON array. |
 | `POST /_control/records/<service>[?after=<step>]` | Adds an [update](#updates). Answers `{ok: true, added, counts}`, a 400 `{ok: false, error, counts}`, or a 409 with `retry_after_seconds`. |
 | `POST /_control/phase` | `{"name": <phase>}`: every request from now on is logged and counted in that phase (`agent` until one is marked), and the changes are counted from here. The name is a lowercase identifier. Answers `{ok, phase, previous}`. |
@@ -236,6 +249,15 @@ gh api 'repos/linear/linear/contents/packages/sdk/src/schema.graphql?ref=<commit
 then record the commit here and run the tests, which check the fields the fake serves are still the
 schema's.
 
+Neither the SDK schema nor Linear's live introspection tells whether a field exists: both leave out
+fields the API still accepts. Send the live API a query that names the field, with `first: 1` on a
+root such as `issues` (`issueSearch` errors as deprecated), and look for `Cannot query field`;
+compare a candidate schema against what that accepts, not against introspection. Measured
+2026-11-17: the SDK release at the commit above dropped about 650 fields, and of 110 of them probed
+live only `Team.progressHistory` and `Team.currentProgress` were refused. The rest, among them
+`Issue.summary`, `Project.identifier`, `Cycle.progressHistory` and `Comment.threadSummary`, still
+validate against real Linear, and the fake refuses them as a known gap.
+
 ## Adding a service
 
 A service is a module under `launcher/` exporting its name, its API hosts, how it is built from a
@@ -252,7 +274,31 @@ bring later mngr-internal changes across: filter mngr-internal's `main` the
 same way into a fresh clone (the filter is deterministic, so the result shares
 this history), merge it here, run `scripts/port_launcher_tests.py` (which
 rewrites tests the merge brought across from the monorepo's dialect into this
-repository's) and the tests.
+repository's) and the tests. The filter, run in a fresh clone of mngr-internal:
+
+```sh
+P=apps/minds_evals/imbue/minds_evals
+git filter-repo --force --refs main \
+    --path $P/resources/external_services/launcher/ \
+    --path $P/resources/external_services/launcher.mjs \
+    --path $P/resources/external_services/curl_shim.sh \
+    --path $P/templates/environment/external_services/ \
+    --path $P/test_fixtures/external_services/ \
+    --path $P/test_external_services_launcher.py \
+    --path-rename $P/resources/external_services/launcher.mjs:launcher/launcher.mjs \
+    --path-rename $P/resources/external_services/launcher/:launcher/ \
+    --path-rename $P/resources/external_services/curl_shim.sh:curl_shim.sh \
+    --path-rename $P/templates/environment/external_services/: \
+    --path-rename $P/test_fixtures/external_services/:tests/fixtures/ \
+    --path-rename $P/test_external_services_launcher.py:tests/test_launcher.py
+```
+
+Its root commit must come out as `053697c`; if it does not, the filter has
+drifted and the merge would bring a second copy of the history. A file the
+fork has rewritten keeps the fork's version where the two disagree:
+`README.md` is this repository's own, and `curl_shim.sh` keeps the fork's
+handling of latchkey's curl config file, which `tests/test_curl_shim.py`
+covers.
 
 ## Developing
 
