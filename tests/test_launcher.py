@@ -10,6 +10,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 from typing import Any
 
 import httpx
@@ -26,6 +27,15 @@ from conftest import fixture_text
 _SLACK_TOKEN = "xoxb-fake-redwood-slack-token"
 _LINEAR_TOKEN = "lin_api_fakeredwoodlineartoken"
 _SLACK_HEADERS = {"Authorization": "Bearer {}".format(_SLACK_TOKEN)}
+# What the launcher reports a Slack update added or changed, when it was nothing.
+_NO_SLACK_CHANGES = {
+    "slack_messages": 0,
+    "slack_edits": 0,
+    "slack_deletions": 0,
+    "slack_renames": 0,
+    "slack_archives": 0,
+    "slack_departures": 0,
+}
 
 
 def _slack(services: RunningFakes, method: str, **params: str) -> dict[str, Any]:
@@ -188,11 +198,15 @@ def _shifted_ms(stamp: str) -> int:
     return round((datetime.fromisoformat(stamp).timestamp() + TEST_SHIFT_SECONDS) * 1000)
 
 
-def _shifted_date_header(stamp: str) -> str:
-    """A seed's date as a Date header serves it under the test's shift: in the offset the seed states,
-    with the day unpadded as Gmail writes it."""
-    moment = datetime.fromisoformat(stamp) + timedelta(seconds=TEST_SHIFT_SECONDS)
+def _date_header(moment: datetime) -> str:
+    """An instant as a Date header states it, in the zone the instant is in, with the day unpadded as
+    Gmail writes it."""
     return "{:%a}, {} {:%b %Y %H:%M:%S %z}".format(moment, moment.day, moment)
+
+
+def _shifted_date_header(stamp: str) -> str:
+    """A seed's date as a Date header serves it under the test's shift, in the offset the seed states."""
+    return _date_header(datetime.fromisoformat(stamp) + timedelta(seconds=TEST_SHIFT_SECONDS))
 
 
 def test_the_stores_hold_the_seed_and_nothing_of_the_emulators_own(fakes: RunningFakes) -> None:
@@ -884,6 +898,114 @@ def test_a_relative_timestamp_may_count_from_the_end_of_an_earlier_step(
     assert unknown.status_code == 400 and "nosuch" in unknown.json()["error"]
 
 
+def test_a_gmail_message_may_be_dated_relatively_with_its_offset_stated_apart(
+    fakes: RunningFakes,
+) -> None:
+    """An update's message dated `<step>+HH:MM:SS` lands that long after the step's last request, as a
+    Slack message does, and is history newer than the seed's; a relative instant carries no offset, so
+    `date_offset` states the Date header's, UTC when none is given, and an absolutely dated message may
+    not carry one."""
+    before = _gmail(fakes, "me/profile")
+    update = {
+        "messages": [
+            {**_PLACEABLE_EMAIL, "key": "relative-pacific", "date": "mirror+00:00:00", "date_offset": "-07:00"},
+            {
+                **_PLACEABLE_EMAIL,
+                "key": "relative-utc",
+                "date": "mirror+00:00:00.000001",
+                "in_reply_to": "invoice-followup",
+            },
+        ]
+    }
+
+    added = _add_after(fakes, "google", "mirror", update)
+    refused = _add_after(
+        fakes, "google", "mirror", {"messages": [{**_PLACEABLE_EMAIL, "key": "twice", "date_offset": "Z"}]}
+    )
+
+    assert added.status_code == 200, added.text
+    ended = _instant(_control(fakes, "health")["step_ends"]["mirror"]["last_request_at"])
+    keys = _message_keys(fakes)
+    pacific = _gmail(fakes, "me/messages/{}".format(keys["relative-pacific"]))
+    utc = _gmail(fakes, "me/messages/{}".format(keys["relative-utc"]))
+    # A microsecond of fraction is below the millisecond the fake keeps, so both land on the end itself.
+    assert pacific["internalDate"] == utc["internalDate"] == str(round(ended.timestamp() * 1000))
+    assert _headers(pacific)["Date"] == _date_header(ended.astimezone(timezone(timedelta(hours=-7))))
+    assert _headers(utc)["Date"] == _date_header(ended)
+    assert utc["threadId"] == keys["invoice-question"]
+    history = _gmail(fakes, "me/history", startHistoryId=before["historyId"])
+    assert [entry["message"]["id"] for record in history["history"] for entry in record["messagesAdded"]] == [
+        keys["relative-pacific"],
+        keys["relative-utc"],
+    ]
+    assert refused.status_code == 400 and "date_offset beside an absolute date" in refused.json()["error"]
+
+
+def test_the_build_check_and_the_fake_gmail_refuse_the_same_date_offsets(
+    fakes: RunningFakes,
+) -> None:
+    """A relatively dated message's `date_offset` is checked twice, at build and by the fake, and the
+    two agree on every value: an offset a real zone could have is taken by both, and one outside it
+    (or not an offset at all) is refused by both in the same words, before the fake would serve a Date
+    header with a malformed zone."""
+    refusal = "is not Z or a UTC offset such as +01:00 with hours up to 14 and minutes under 60"
+
+    for index, (offset, is_real) in enumerate(
+        (
+            ("Z", True),
+            ("+14:00", True),
+            ("-12:00", True),
+            ("+05:45", True),
+            ("+15:00", False),
+            ("-03:60", False),
+            ("+99:99", False),
+            ("PST", False),
+        )
+    ):
+        update = {
+            "messages": [
+                {
+                    **_PLACEABLE_EMAIL,
+                    "key": "offset-{}".format(index),
+                    "date": "mirror+00:00:00",
+                    "date_offset": offset,
+                }
+            ]
+        }
+        added = _add_after(fakes, "google", "mirror", update)
+        if is_real:
+            assert added.status_code == 200, (offset, added.text)
+        else:
+            assert added.status_code == 400 and refusal in added.json()["error"], (offset, added.text)
+
+
+def test_a_comment_moves_its_issues_updated_at_forward(fakes: RunningFakes) -> None:
+    """A comment is activity on its issue, as on Linear: the issue's updatedAt moves to the comment's
+    creation when that is later, which is how a downloader walking issues by updatedAt meets the
+    issue again, and stays where it was for a comment dated before it."""
+    update = {
+        "comments": [
+            {"issue": "ENG-1", "user": "Thomas Baird", "body": "Reopening this.", "created_at": "mirror+00:00:00"},
+            {
+                "issue": "ENG-2",
+                "user": "Thomas Baird",
+                "body": "An older note.",
+                "created_at": "2026-03-19T10:00:00.000Z",
+            },
+        ]
+    }
+
+    added = _add_after(fakes, "linear", "mirror", update)
+
+    assert added.status_code == 200, added.text
+    ended = _control(fakes, "health")["step_ends"]["mirror"]["last_request_at"]
+    issues = _linear(fakes, "{ issues(orderBy: updatedAt) { nodes { identifier updatedAt } } }")
+    assert [(issue["identifier"], issue["updatedAt"]) for issue in issues.json()["data"]["issues"]["nodes"]] == [
+        ("ENG-1", ended),
+        ("ENG-2", _shifted_iso("2026-03-20T12:00:00.000Z")),
+    ]
+
+
 def test_client_counts_names_each_channels_newest_message_and_its_last_change(
     fakes: RunningFakes,
 ) -> None:
@@ -976,7 +1098,7 @@ def test_an_update_edits_a_message_it_names_with_edited_ts_and_refuses_a_bare_re
     )
 
     assert added.status_code == 200, added.text
-    assert added.json()["added"] == {"slack_messages": 0, "slack_edits": 1}
+    assert added.json()["added"] == {**_NO_SLACK_CHANGES, "slack_edits": 1}
     ended = _control(fakes, "health")["step_ends"]["mirror"]["last_request_at"]
     history = _slack(fakes, "conversations.history", channel=channel_id)["messages"]
     message = next(m for m in history if m["ts"] == _shifted(root))
@@ -995,6 +1117,514 @@ def test_an_update_edits_a_message_it_names_with_edited_ts_and_refuses_a_bare_re
     assert unknown.status_code == 400 and "no such message" in unknown.json()["error"]
     unchanged = _slack(fakes, "conversations.history", channel=channel_id)["messages"]
     assert next(m for m in unchanged if m["ts"] == _shifted(root))["text"] == message["text"]
+
+
+def _checked(services: RunningFakes, known: None, after: str, update: dict[str, Any]) -> None:
+    """Post a Slack update the launcher takes, naming the step it follows. `known` stands where the
+    monorepo threads what its seed checks hold, so the tests read as they do there."""
+    added = _add_after(services, "slack", after, update)
+    assert added.status_code == 200, added.text
+    return known
+
+
+def _refused(services: RunningFakes, known: None, after: str, update: dict[str, Any]) -> str:
+    """Post a Slack update the launcher refuses, and return its refusal."""
+    refused = _add_after(services, "slack", after, update)
+    assert refused.status_code == 400, refused.text
+    return refused.json()["error"]
+
+
+def _slack_seed_known() -> None:
+    return None
+
+
+def _counts_row(services: RunningFakes, channel_id: str) -> dict[str, Any] | None:
+    return next((row for row in _slack_post(services, "client.counts")["channels"] if row["id"] == channel_id), None)
+
+
+def test_an_update_deletes_a_message_it_names_with_deleted_ts(fakes: RunningFakes) -> None:
+    """A deleted reply leaves its thread and its parent's counts follow; a deleted top-level message
+    with no replies is gone; one with replies is left as Slack leaves it, a tombstone heading the
+    thread; and client.counts moves the channel's `updated` for each, which is how a downloader that
+    reads the sidebar's counts is told the channel changed."""
+    channel_id = _channel_id(fakes, "eng-oncall")
+    root, reply, lone = "1773900000.000000", "1773900600.000000", "1774000000.000000"
+    before = _counts_row(fakes, channel_id)
+    assert before is not None
+    held_before = _control(fakes, "health")["counts"]["slack"]["messages"]
+    known = _slack_seed_known()
+
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {"messages": [{"channel": "eng-oncall", "ts": reply, "deleted_ts": "mirror+00:00:00"}]},
+    )
+
+    history = _slack(fakes, "conversations.history", channel=channel_id)["messages"]
+    parent = next(m for m in history if m["ts"] == _shifted(root))
+    assert not {"reply_count", "reply_users", "thread_ts", "latest_reply"} & set(parent)
+    assert [
+        m["ts"]
+        for m in _slack(fakes, "conversations.replies", channel=channel_id, ts=_shifted(root))["messages"]
+    ] == [_shifted(root)]
+    after_reply = _counts_row(fakes, channel_id)
+    assert after_reply is not None
+    assert after_reply["latest"] == before["latest"] and float(after_reply["updated"]) > float(before["updated"])
+
+    # A reply makes the lone root a thread's parent, and deleting the parent leaves a tombstone.
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {
+                    "channel": "eng-oncall",
+                    "user": "claire",
+                    "ts": "mirror+00:00:00.000001",
+                    "thread_ts": lone,
+                    "text": "Yes, in ENG-2.",
+                }
+            ]
+        },
+    )
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {"messages": [{"channel": "eng-oncall", "ts": lone, "deleted_ts": "mirror+00:00:00.000002"}]},
+    )
+    tombstone = next(
+        m
+        for m in _slack(fakes, "conversations.history", channel=channel_id)["messages"]
+        if m["ts"] == _shifted(lone)
+    )
+    assert (tombstone["subtype"], tombstone["text"], tombstone["user"]) == (
+        "tombstone",
+        "This message was deleted.",
+        "USLACKBOT",
+    )
+    assert (tombstone["reply_count"], tombstone["thread_ts"]) == (1, _shifted(lone))
+    thread = _slack(fakes, "conversations.replies", channel=channel_id, ts=_shifted(lone))["messages"]
+    assert [m.get("subtype") for m in thread] == ["tombstone", None]
+    # The placeholder is no one's words: search never matches it, and nobody is a member for it.
+    assert _search(fakes, "tracked") == [] and _search(fakes, "deleted") == []
+    assert "USLACKBOT" not in _members(fakes, "eng-oncall")
+
+    # A top-level message with no replies is gone.
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {"channel": "announcements", "ts": "1769123456.000000", "deleted_ts": "mirror+00:00:00.000003"}
+            ]
+        },
+    )
+    assert (
+        _slack(fakes, "conversations.history", channel=_channel_id(fakes, "announcements"))[
+            "messages"
+        ]
+        == []
+    )
+    assert _control(fakes, "health")["counts"]["slack"]["messages"] == held_before - 2 + 1
+
+    # The checks and the launcher refuse the same deletions, and a refused one changes nothing.
+    assert "deleted already" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"messages": [{"channel": "eng-oncall", "ts": lone, "deleted_ts": "mirror+00:00:00.000004"}]},
+    )
+    assert "no such message" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {"channel": "announcements", "ts": "1769123456.000000", "deleted_ts": "mirror+00:00:00.000004"}
+            ]
+        },
+    )
+    assert "deleted_ts alone" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"messages": [{"channel": "eng-oncall", "ts": root, "deleted_ts": "mirror+00:00:00.000004", "text": "gone"}]},
+    )
+    assert "no later than it was posted" in _refused(
+        fakes, known, "mirror", {"messages": [{"channel": "eng-oncall", "ts": root, "deleted_ts": root}]}
+    )
+    assert "not edited" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {
+                    "channel": "eng-oncall",
+                    "user": "claire",
+                    "ts": lone,
+                    "edited_ts": "mirror+00:00:00.000004",
+                    "text": "back",
+                }
+            ]
+        },
+    )
+    assert _control(fakes, "health")["counts"]["slack"]["messages"] == held_before - 2 + 1
+
+
+def test_a_tombstone_is_gone_once_its_last_reply_is_deleted(fakes: RunningFakes) -> None:
+    """A deleted parent with two replies is left as a tombstone; deleting both replies removes it, so
+    its ts answers conversations.history and conversations.replies as a ts that never held a message."""
+    channel_id = _channel_id(fakes, "eng-oncall")
+    root, reply = "1773900000.000000", "1773900600.000000"
+    known = _checked(
+        fakes,
+        _slack_seed_known(),
+        "mirror",
+        {
+            "messages": [
+                {
+                    "channel": "eng-oncall",
+                    "user": "claire",
+                    "ts": "mirror+00:00:00",
+                    "thread_ts": root,
+                    "text": "A second reply.",
+                },
+                {"channel": "eng-oncall", "ts": root, "deleted_ts": "mirror+00:00:00.000001"},
+            ]
+        },
+    )
+    history = _slack(fakes, "conversations.history", channel=channel_id)["messages"]
+    assert next(m for m in history if m["ts"] == _shifted(root))["subtype"] == "tombstone"
+
+    _checked(
+        fakes,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {"channel": "eng-oncall", "ts": reply, "deleted_ts": "mirror+00:00:00.000002"},
+                {"channel": "eng-oncall", "ts": "mirror+00:00:00", "deleted_ts": "mirror+00:00:00.000003"},
+            ]
+        },
+    )
+
+    history = _slack(fakes, "conversations.history", channel=channel_id)["messages"]
+    assert _shifted(root) not in {m["ts"] for m in history}
+    assert _slack(fakes, "conversations.replies", channel=channel_id, ts=_shifted(root)) == _slack(
+        fakes, "conversations.replies", channel=channel_id, ts="1700000000.000000"
+    )
+
+
+def test_an_update_renames_a_channel_which_keeps_its_id_under_its_new_name(
+    fakes: RunningFakes,
+) -> None:
+    """A rename keeps the channel's id, lists it under the new name alone, posts Slack's channel_name
+    message, and from then on the file names the channel by its new name; the old name is free for
+    a new channel."""
+    channel_id = _channel_id(fakes, "eng-oncall")
+    creator = _slack(fakes, "conversations.info", channel=channel_id)["channel"]["creator"]
+    known = _slack_seed_known()
+
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {
+            "channels": [{"name": "eng-oncall", "renamed_to": "oncall", "renamed_ts": "mirror+00:00:00"}],
+            "messages": [
+                {
+                    "channel": "oncall",
+                    "user": "claire",
+                    "ts": "mirror+00:00:00.000001",
+                    "text": "Shorter name, same channel.",
+                }
+            ],
+        },
+    )
+
+    listed = {ch["name"]: ch["id"] for ch in _slack(fakes, "conversations.list")["channels"]}
+    assert listed["oncall"] == channel_id and "eng-oncall" not in listed
+    assert _slack(fakes, "conversations.info", channel=channel_id)["channel"]["name"] == "oncall"
+    history = _slack(fakes, "conversations.history", channel=channel_id)["messages"]
+    notice = next(m for m in history if m.get("subtype") == "channel_name")
+    assert (notice["old_name"], notice["name"], notice["user"]) == ("eng-oncall", "oncall", creator)
+    assert notice["text"] == '<@{}> has renamed the channel from "eng-oncall" to "oncall"'.format(creator)
+    ended = _control(fakes, "health")["step_ends"]["mirror"]["last_request_at"]
+    assert notice["ts"] == "{}.000000".format(int(_instant(ended).timestamp()))
+    assert _search(fakes, "shorter in:#oncall") == ["{}.000001".format(int(_instant(ended).timestamp()))]
+    # A later file lists the channel by its new name, and its id stays; a message under the old name
+    # names no channel, and an edit of a held message is made under the new name.
+    known = _checked(
+        fakes, known, "mirror", {"channels": [{"name": "oncall", "members": ["morgan.reyes"]}]}
+    )
+    assert _slack(fakes, "conversations.info", channel=channel_id)["channel"]["id"] == channel_id
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {
+                    "channel": "oncall",
+                    "user": "claire",
+                    "ts": "1773900000.000000",
+                    "edited_ts": "mirror+00:00:00.000002",
+                    "text": "ALERT resolved",
+                }
+            ]
+        },
+    )
+    assert "unknown channel" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"messages": [{"channel": "eng-oncall", "user": "claire", "ts": "mirror+00:00:00.000003", "text": "Lost."}]},
+    )
+    assert "never changes" in _refused(
+        fakes, known, "mirror", {"channels": [{"name": "oncall", "id": "C0000000001"}]}
+    )
+    assert "names a conversation the fake holds" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"channels": [{"name": "oncall", "renamed_to": "announcements", "renamed_ts": "mirror+00:00:00.000003"}]},
+    )
+    assert "together" in _refused(
+        fakes, known, "mirror", {"channels": [{"name": "oncall", "renamed_to": "on-call"}]}
+    )
+    # The old name is free, but the channel kept the id derived from it, so a new channel states one.
+    assert "takes the id" in _refused(fakes, known, "mirror", {"channels": [{"name": "eng-oncall"}]})
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {
+            "channels": [{"name": "eng-oncall", "id": "C0NEWONCALL"}],
+            "messages": [
+                {
+                    "channel": "eng-oncall",
+                    "user": "claire",
+                    "ts": "mirror+00:00:00.000003",
+                    "text": "A new channel under the old name.",
+                }
+            ],
+        },
+    )
+    assert _channel_id(fakes, "eng-oncall") == "C0NEWONCALL" != channel_id
+
+
+def test_an_update_archives_a_channel_which_still_answers_history_and_takes_no_message(
+    fakes: RunningFakes,
+) -> None:
+    """An archived channel is left out of a listing that excludes archived channels, still answers
+    conversations.history and conversations.replies with Slack's channel_archive message last, has no
+    row in client.counts, and takes nothing more."""
+    channel_id = _channel_id(fakes, "eng-oncall")
+    known = _slack_seed_known()
+    assert "no later than its last message" in _refused(
+        fakes, known, "mirror", {"channels": [{"name": "eng-oncall", "archived_ts": "1773900000.000000"}]}
+    )
+
+    known = _checked(
+        fakes, known, "mirror", {"channels": [{"name": "eng-oncall", "archived_ts": "mirror+00:00:00"}]}
+    )
+
+    assert "eng-oncall" not in [
+        ch["name"] for ch in _slack(fakes, "conversations.list", exclude_archived="true")["channels"]
+    ]
+    listed = next(ch for ch in _slack(fakes, "conversations.list")["channels"] if ch["id"] == channel_id)
+    assert listed["is_archived"] is True
+    assert channel_id in [ch["id"] for ch in _slack(fakes, "users.conversations")["channels"]]
+    assert channel_id not in [
+        ch["id"] for ch in _slack(fakes, "users.conversations", exclude_archived="true")["channels"]
+    ]
+    history = _slack(fakes, "conversations.history", channel=channel_id)["messages"]
+    assert [m.get("subtype") for m in history] == ["channel_archive", None, None]
+    assert history[0]["text"].endswith("has archived the channel")
+    assert (
+        len(
+            _slack(fakes, "conversations.replies", channel=channel_id, ts=_shifted("1773900000.000000"))[
+                "messages"
+            ]
+        )
+        == 2
+    )
+    assert _counts_row(fakes, channel_id) is None
+    before = _control(fakes, "health")["counts"]
+    assert "takes no message" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {"channel": "eng-oncall", "user": "claire", "ts": "mirror+00:00:00.000001", "text": "Too late."}
+            ]
+        },
+    )
+    assert "takes no message" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"messages": [{"channel": "eng-oncall", "ts": "1774000000.000000", "deleted_ts": "mirror+00:00:00.000001"}]},
+    )
+    assert "takes no change" in _refused(
+        fakes, known, "mirror", {"channels": [{"name": "eng-oncall", "members": ["claire"]}]}
+    )
+    assert "takes no change" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"channels": [{"name": "eng-oncall", "renamed_to": "oncall", "renamed_ts": "mirror+00:00:00.000001"}]},
+    )
+    assert "takes no change" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"channels": [{"name": "eng-oncall", "archived_ts": "mirror+00:00:00.000001"}]},
+    )
+    assert _control(fakes, "health")["counts"] == before
+
+
+def test_an_update_removes_the_members_a_channel_lists_as_left(fakes: RunningFakes) -> None:
+    """A member who left is no member, is listed the channel no more and posts in it no more, whatever
+    they posted before, until `members` names them again; a channel keeps at least one member."""
+    channel_id = _channel_id(fakes, "eng-oncall")
+    ids = _user_ids(fakes)
+    assert "claire" in _members(fakes, "eng-oncall")
+    known = _slack_seed_known()
+
+    known = _checked(fakes, known, "mirror", {"channels": [{"name": "eng-oncall", "left": ["claire"]}]})
+
+    assert _members(fakes, "eng-oncall") == {"morgan.reyes", "pagerbot"}
+    assert channel_id not in [
+        ch["id"] for ch in _slack(fakes, "users.conversations", user=ids["claire"])["channels"]
+    ]
+    assert _counts_row(fakes, channel_id) is not None
+    assert "who left the channel" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"messages": [{"channel": "eng-oncall", "user": "claire", "ts": "mirror+00:00:00.000001", "text": "Back?"}]},
+    )
+    # Another file's message dates the channel again and does not bring her back.
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {
+            "messages": [
+                {"channel": "eng-oncall", "user": "morgan.reyes", "ts": "mirror+00:00:00.000001", "text": "Noted."}
+            ]
+        },
+    )
+    assert "claire" not in _members(fakes, "eng-oncall")
+    known = _checked(fakes, known, "mirror", {"channels": [{"name": "eng-oncall", "members": ["claire"]}]})
+    assert "claire" in _members(fakes, "eng-oncall")
+    known = _checked(
+        fakes,
+        known,
+        "mirror",
+        {"messages": [{"channel": "eng-oncall", "user": "claire", "ts": "mirror+00:00:00.000002", "text": "Back."}]},
+    )
+    assert "no member" in _refused(
+        fakes, known, "mirror", {"channels": [{"name": "announcements", "left": ["pagerbot"]}]}
+    )
+    assert "no member" in _refused(
+        fakes, known, "mirror", {"channels": [{"name": "announcements", "left": ["claire"]}]}
+    )
+    assert "both members and left" in _refused(
+        fakes,
+        known,
+        "mirror",
+        {"channels": [{"name": "eng-oncall", "members": ["claire"], "left": ["claire"]}]},
+    )
+    assert "unknown member nobody" in _refused(
+        fakes, known, "mirror", {"channels": [{"name": "eng-oncall", "left": ["nobody"]}]}
+    )
+
+
+def test_a_renamed_channel_is_served_with_its_previous_names_newest_first(
+    fakes: RunningFakes,
+) -> None:
+    """conversations.info, conversations.list and users.conversations serve a channel's earlier
+    names, an empty list for a channel never renamed, and none for a dm."""
+    channel_id = _channel_id(fakes, "eng-oncall")
+    dms = _dms(fakes)
+    assert _slack(fakes, "conversations.info", channel=channel_id)["channel"]["previous_names"] == []
+    known = _checked(
+        fakes,
+        _slack_seed_known(),
+        "mirror",
+        {"channels": [{"name": "eng-oncall", "renamed_to": "oncall", "renamed_ts": "mirror+00:00:00"}]},
+    )
+    _checked(
+        fakes,
+        known,
+        "mirror",
+        {"channels": [{"name": "oncall", "renamed_to": "on-call", "renamed_ts": "mirror+00:00:00.000001"}]},
+    )
+
+    info = _slack(fakes, "conversations.info", channel=channel_id)["channel"]
+    listed = _slack(fakes, "conversations.list")["channels"]
+    mine = _slack(fakes, "users.conversations", types="public_channel,im,mpim")["channels"]
+
+    assert (info["name"], info["previous_names"]) == ("on-call", ["oncall", "eng-oncall"])
+    assert {channel["name"]: channel["previous_names"] for channel in listed} == {
+        "announcements": [],
+        "on-call": ["oncall", "eng-oncall"],
+    }
+    assert {channel["id"]: channel.get("previous_names") for channel in mine} == {
+        channel_id: ["oncall", "eng-oncall"],
+        dms["im"]["id"]: None,
+        dms["mpim"]["id"]: None,
+    }
+
+
+def test_a_channel_renamed_through_the_api_is_served_with_its_previous_names(
+    fakes: RunningFakes,
+) -> None:
+    """conversations.rename records the name a channel had, as an update's rename does; a refused
+    rename records nothing."""
+    created = _slack(fakes, "conversations.create", name="drafts")["channel"]
+    renamed = _slack(fakes, "conversations.rename", channel=created["id"], name="drafts-2")
+    assert (renamed["channel"]["name"], renamed["channel"]["previous_names"]) == ("drafts-2", ["drafts"])
+    assert _slack(fakes, "conversations.rename", channel=created["id"], name="eng-oncall")["ok"] is False
+    _slack(fakes, "conversations.rename", channel=created["id"], name="drafts-3")
+
+    info = _slack(fakes, "conversations.info", channel=created["id"])["channel"]
+    assert (info["name"], info["previous_names"]) == ("drafts-3", ["drafts-2", "drafts"])
+
+
+def test_the_checks_and_the_launcher_read_a_null_channel_change_or_deletion_alike(
+    fakes: RunningFakes,
+) -> None:
+    """A change key that is present is stated whatever its value: a null `left`, `renamed_to` or
+    `renamed_ts` is refused, as is a null `archived_ts` on a channel nothing may change; a null
+    `archived_ts` on a held channel archives nothing, and a null `deleted_ts` deletes nothing."""
+    known = _slack_seed_known()
+    for change in ({"left": None}, {"renamed_to": None}, {"renamed_ts": None}):
+        _refused(fakes, known, "mirror", {"channels": [{"name": "eng-oncall", **change}]})
+    _refused(fakes, known, "mirror", {"channels": [{"name": "brand-new", "archived_ts": None}]})
+
+    _checked(
+        fakes,
+        known,
+        "mirror",
+        {
+            "channels": [{"name": "eng-oncall", "archived_ts": None}],
+            "messages": [{**_PLACEABLE_MESSAGE, "ts": "mirror+00:00:00", "deleted_ts": None}],
+        },
+    )
+
+    channel_id = _channel_id(fakes, "eng-oncall")
+    assert _slack(fakes, "conversations.info", channel=channel_id)["channel"]["is_archived"] is False
+    history = _slack(fakes, "conversations.history", channel=channel_id)["messages"]
+    assert any(message["text"] == _PLACEABLE_MESSAGE["text"] for message in history)
 
 
 def test_an_update_edits_an_issue_it_names_with_a_later_updated_at(fakes: RunningFakes) -> None:
@@ -1473,7 +2103,7 @@ def test_an_update_lands_on_its_own_service_with_the_seeds_shift(fakes: RunningF
         fakes, "linear", fixture_text("update", "linear")
     )
 
-    assert (slack_added.status_code, slack_added.json()["added"]) == (200, {"slack_messages": 2, "slack_edits": 0})
+    assert (slack_added.status_code, slack_added.json()["added"]) == (200, {**_NO_SLACK_CHANGES, "slack_messages": 2})
     # Each service's update is its own request: Slack's left Linear holding what it was seeded with.
     assert (after_slack["slack"]["messages"], after_slack["linear"]["issues"]) == (9, 2)
     assert (linear_added.status_code, linear_added.json()["added"]) == (
@@ -1649,6 +2279,30 @@ def test_a_request_for_a_services_other_host_is_not_found_and_counted(
         ("https://uploads.linear.app/graphql", "linear:host:uploads.linear.app"),
         ("https://slack.com/api/auth.test", None),
     ]
+
+
+def test_linear_serves_an_issues_label_ids_and_a_comments_issue_id_from_the_store(
+    fakes: RunningFakes,
+) -> None:
+    """A downloader that asks for ids rather than nested objects gets the same records: an issue's
+    `labelIds` are its labels' ids in their order, a comment's `issueId` is its issue's, and neither
+    is counted as a gap. The fake holds no comment threads, so a comment's `parentId` is null."""
+    answer = _linear(
+        fakes,
+        "{ issues { nodes { id identifier labelIds labels { nodes { id } } delegate { id } } } "
+        "comments { nodes { issueId parentId } } viewer { avatarUrl app } }",
+    )
+
+    assert answer.status_code == 200 and "errors" not in answer.json()
+    data = answer.json()["data"]
+    issues = {node["identifier"]: node for node in data["issues"]["nodes"]}
+    assert issues["ENG-1"]["labelIds"] == [label["id"] for label in issues["ENG-1"]["labels"]["nodes"]]
+    assert len(issues["ENG-1"]["labelIds"]) == 1
+    assert issues["ENG-2"]["labelIds"] == []
+    assert all(node["delegate"] is None for node in issues.values())
+    assert data["comments"]["nodes"] == [{"issueId": issues["ENG-2"]["id"], "parentId": None}]
+    assert data["viewer"] == {"avatarUrl": None, "app": False}
+    assert _control(fakes, "health")["unsupported_calls"] == {}
 
 
 def test_a_public_linear_field_or_argument_the_fake_lacks_is_answered_empty_and_counted(
@@ -1915,6 +2569,33 @@ def test_an_update_that_is_not_json_is_refused_as_one(fakes: RunningFakes) -> No
     assert _control(fakes, "health")["counts"] == before
 
 
+_PLACEABLE_ISSUE = {
+    "identifier": "ENG-20",
+    "team": "ENG",
+    "title": "Refers to something",
+    "state": "Planned",
+    "created_at": "2026-03-20T21:00:00.000Z",
+}
+_PLACEABLE_COMMENT = {"issue": "ENG-1", "body": "Noted.", "created_at": "2026-03-20T22:00:00.000Z"}
+_PLACEABLE_MESSAGE = {"channel": "eng-oncall", "user": "claire", "ts": "1774060000.000000", "text": "Noted."}
+_PLACEABLE_EMAIL = {
+    "key": "placeable",
+    "mailbox": "morgan.reyes@redwood.example",
+    "from": "Priya Shah <priya@northwind.example>",
+    "to": "morgan.reyes@redwood.example",
+    "subject": "Noted",
+    "date": "2026-03-20T15:30:00-07:00",
+    "body": "Noted.",
+}
+_PLACEABLE_EVENT = {
+    "key": "placeable-event",
+    "owner": "morgan.reyes@redwood.example",
+    "summary": "Noted",
+    "start": "2026-03-23T09:00:00-07:00",
+    "end": "2026-03-23T09:30:00-07:00",
+}
+
+
 def test_the_access_log_holds_one_line_per_request_and_no_token(fakes: RunningFakes) -> None:
     _control(fakes, "health")
     httpx.get(
@@ -1971,6 +2652,8 @@ def test_changes_are_what_the_running_phase_did_to_the_stores(fakes: RunningFake
 
     quiet = _control(fakes, "changes")
     assert (quiet["phase"], quiet["changes"], quiet["calls"]) == ("verification", {}, {})
+    # A served service the phase did not reach is still counted, at 0.
+    assert quiet["requests"] == {"slack": 0, "linear": 0, "google": 0}
     _slack_post(fakes, "chat.postMessage", channel=channel_id, text="Posted by a flow.")
     deleted = _slack_post(fakes, "chat.delete", channel=channel_id, ts=agent_post["ts"])
     assert deleted["ok"], deleted
@@ -2002,8 +2685,11 @@ def test_changes_are_what_the_running_phase_did_to_the_stores(fakes: RunningFake
         "POST slack.com/api/chat.delete": 1,
         "POST gmail.googleapis.com/gmail/v1/users/me/messages/{}/modify".format(message_id): 1,
     }
+    # Unlike the calls, the requests count the reads too.
+    assert answer["requests"] == {"slack": 3, "linear": 0, "google": 1}
     previous = answer["previous_phase"]
     assert (previous["phase"], previous["calls"]) == ("agent", {"POST slack.com/api/chat.postMessage": 1})
+    assert previous["requests"] == {"slack": 2, "linear": 0, "google": 0}
     # A keyed record is how a check finds what a new one refers to: a seeded thread's id, a dm's channel.
     keyed = answer["keyed"]
     assert "invoice-question" in {message["seed_key"] for message in keyed["google"]["google.messages"]}

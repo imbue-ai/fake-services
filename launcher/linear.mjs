@@ -1,6 +1,7 @@
 // The fake Linear: one GraphQL endpoint served from Linear's public schema by the resolvers here, on
 // a store that @emulators/linear seeds and resolves references in. Issues keep the seed's
-// identifiers and timestamps, with estimate, parent/children and relations; every other record takes
+// identifiers and timestamps (a comment moves its issue's updatedAt forward to it, as Linear does),
+// with estimate, parent/children and relations; every other record takes
 // the dates the seed states or derives them from the seed's records (settle()), and a project serves
 // its lead and planned dates; queries take nested filters, date/number comparators, orderBy and
 // searchIssues; a public field or argument the fake does not hold is answered empty and counted; a
@@ -530,6 +531,9 @@ export function create(seed, clock) {
         display_icon_url: null,
       });
       rec.created_at = rec.updated_at = clock.iso(c.created_at);
+      // A comment is activity on its issue: Linear moves the issue's updatedAt to it, which is how a
+      // downloader that walks issues by updatedAt learns of a new comment on an issue it holds.
+      if (rec.created_at > issue.updated_at) issue.updated_at = rec.created_at;
       comments++;
     }
     settle(before, stated);
@@ -579,7 +583,7 @@ export function create(seed, clock) {
     // What a query is answered with. A field that is a function is resolved on demand with the
     // query's arguments, so a record's relations are read only when asked for.
     const fUser = (u) => u && {
-      id: u.linear_id, name: u.name, displayName: u.display_name, email: u.email, active: u.active, admin: u.admin, isMe: u.linear_id === me?.linear_id,
+      id: u.linear_id, name: u.name, displayName: u.display_name, email: u.email, avatarUrl: u.avatar_url, active: u.active, admin: u.admin, app: u.app, isMe: u.linear_id === me?.linear_id,
       createdAt: u.created_at, updatedAt: u.updated_at, url: `${orgUrl}/profiles/${u.display_name}`,
       assignedIssues: issuesOf((i) => i.assignee_id === u.linear_id),
       createdIssues: issuesOf((i) => i.creator_id === u.linear_id),
@@ -620,15 +624,21 @@ export function create(seed, clock) {
       activeCycle: () => fCycle(ls.cycles.findBy("team_id", t.linear_id).find(isActiveCycle)),
       issues: issuesOf((i) => i.team_id === t.linear_id),
     };
-    const fComment = (c) => ({ id: c.linear_id, body: c.body, createdAt: c.created_at, updatedAt: c.updated_at, url: `${orgUrl}/issue/${by(ls.issues, c.issue_id).identifier}#comment-${c.linear_id.slice(0, 8)}`, user: () => fUser(by(ls.users, c.user_id)), issue: () => fIssue(by(ls.issues, c.issue_id)) });
+    // The fake holds no comment threads, so every comment is a top-level one: its parentId is null.
+    const fComment = (c) => ({
+      id: c.linear_id, body: c.body, createdAt: c.created_at, updatedAt: c.updated_at, url: `${orgUrl}/issue/${by(ls.issues, c.issue_id).identifier}#comment-${c.linear_id.slice(0, 8)}`,
+      issueId: c.issue_id, parentId: null, user: () => fUser(by(ls.users, c.user_id)), issue: () => fIssue(by(ls.issues, c.issue_id)),
+    });
     const fRelation = (r) => ({ id: r.linear_id, type: r.type, createdAt: by(ls.issues, r.issue_id).created_at, issue: () => fIssue(by(ls.issues, r.issue_id)), relatedIssue: () => fIssue(by(ls.issues, r.related_issue_id)) });
     const fIssue = (i) => i && {
       id: i.linear_id, identifier: i.identifier, number: i.number, title: i.title, description: i.description, priority: i.priority, priorityLabel: PRIORITY_LABELS[i.priority],
       estimate: i.estimate ?? null, url: i.url, branchName: `${i.identifier.toLowerCase()}-${i.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}`,
       createdAt: i.created_at, updatedAt: i.updated_at, archivedAt: i.archived_at, canceledAt: i.canceled_at, completedAt: i.completed_at, startedAt: i.started_at, dueDate: i.due_date, trashed: null,
       team: () => fTeam(by(ls.teams, i.team_id)), state: () => fState(by(ls.workflowStates, i.state_id)), assignee: () => fUser(by(ls.users, i.assignee_id)), creator: () => fUser(by(ls.users, i.creator_id)),
+      delegate: () => fUser(by(ls.users, i.delegate_id)),
       project: () => fProject(by(ls.projects, i.project_id)), cycle: () => fCycle(by(ls.cycles, i.cycle_id)), parent: () => fIssue(by(ls.issues, i.parent_ref)),
       children: issuesOf((x) => x.parent_ref === i.linear_id),
+      labelIds: () => i.label_ids.filter((id) => by(ls.issueLabels, id)),
       labels: (a, _context, info) => connection(i.label_ids.map((id) => by(ls.issueLabels, id)).filter(Boolean).filter(where(a, info, labelView)), a, fLabel),
       comments: (a, _context, info) => connection(ls.comments.findBy("issue_id", i.linear_id).filter(where(a, info, commentView)).sort((x, y) => x.created_at.localeCompare(y.created_at)), a, fComment),
       relations: (a) => connection(relations.findBy("issue_id", i.linear_id), a, fRelation),

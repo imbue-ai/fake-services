@@ -75,14 +75,17 @@
 //   GET  /_control/state              the stores of the served services, tokens redacted, with the
 //                                     health's timing, faults, counts, rate_limited, faulted and phases
 //   GET  /_control/changes            what the running phase did to the stores, tokens redacted:
-//                                     {phase, since, shift_ms, changes, calls, keyed, previous_phase}.
+//                                     {phase, since, shift_ms, changes, calls, requests, keyed,
+//                                     previous_phase}.
 //                                     changes[<service>][<collection>] holds {added, changed, removed}
 //                                     against the stores as the phase's mark found them (a changed
 //                                     record as {before, after}; a collection nothing touched is left
 //                                     out); calls counts the phase's requests other than GET by
-//                                     "<METHOD> <host><path>"; keyed[<service>][<collection>] lists
-//                                     the records a seed or an update gave a key; previous_phase is
-//                                     {phase, since, calls} of the phase before, null in the first
+//                                     "<METHOD> <host><path>"; requests counts every request of the
+//                                     phase, reads, refused and faulted ones included, by service;
+//                                     keyed[<service>][<collection>] lists the records a seed or an
+//                                     update gave a key; previous_phase is {phase, since, calls,
+//                                     requests} of the phase before, null in the first
 //   POST /_control/phase              {"name": <phase>}: every request from now on is logged and
 //                                     counted in that phase ("agent" until one is marked), and the
 //                                     changes are counted from here; answers {ok, phase, previous}
@@ -262,6 +265,13 @@ function callsIn(span, next) {
   }
   return calls;
 }
+// Every request of a span by service, reads and refused or faulted ones included, with a served
+// service the span did not reach at 0.
+function requestsIn(span, next) {
+  const requests = Object.fromEntries(served.map((name) => [name, 0]));
+  for (const line of log.lines.slice(span.firstLine, next?.firstLine)) requests[line.service] = (requests[line.service] ?? 0) + 1;
+  return requests;
+}
 function changesAnswer() {
   const running = spans.at(-1);
   const previous = spans.length > 1 ? spans[0] : null;
@@ -284,8 +294,9 @@ function changesAnswer() {
     shift_ms: shiftMs,
     changes,
     calls: callsIn(running),
+    requests: requestsIn(running),
     keyed,
-    previous_phase: previous ? { phase: previous.phase, since: previous.since, calls: callsIn(previous, running) } : null,
+    previous_phase: previous ? { phase: previous.phase, since: previous.since, calls: callsIn(previous, running), requests: requestsIn(previous, running) } : null,
   };
 }
 

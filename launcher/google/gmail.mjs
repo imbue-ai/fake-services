@@ -1,8 +1,8 @@
 // Gmail v1 for the fake Google: @emulators/google's Gmail routes and store, with what a seeded fake needs on
 // top. Messages are inserted straight into the store, with ids, threads, Message-IDs and historyIds
 // derived from the seed, so they read the same in every run; a message keeps the UTC offset its seed
-// states in its Date header, and its labels are derived from who sent it, and a later file may move
-// them;
+// states in its Date header (an update may date a message relatively, with the offset stated apart),
+// and its labels are derived from who sent it, and a later file may move them;
 // users.getProfile; a search operator the package answers wrongly is counted; a list leaves out an
 // empty list and refuses a malformed page token, a listed label carries no counts, and a message's
 // headers in every format are those of its MIME form, as Gmail does. See google.mjs for the product
@@ -134,6 +134,16 @@ const SEED_SYSTEM_LABELS = new Set(["INBOX", "SENT", "UNREAD", "STARRED", "IMPOR
 // update's messages in date order, after everything the fake already held.
 const HISTORY_BASE = 1000000n;
 const OFFSET = /(Z|([+-])(\d{2}):(\d{2}))$/;
+// A UTC offset on its own, as `date_offset` states the Date header's offset of a relatively dated
+// message, within what a real zone can be. external_services_google.py's build check refuses the same
+// values with the same words.
+const OFFSET_ALONE = /^(?:Z|[+-](\d{2}):(\d{2}))$/;
+const OFFSET_REFUSAL = "is not Z or a UTC offset such as +01:00 with hours up to 14 and minutes under 60";
+const isRealOffset = (text) => {
+  const m = OFFSET_ALONE.exec(text);
+  return m !== null && (m[1] === undefined || (Number(m[1]) <= 14 && Number(m[2]) < 60));
+};
+const offsetMinutesOf = (text) => (text === "Z" ? 0 : (text[0] === "-" ? -1 : 1) * (Number(text.slice(1, 3)) * 60 + Number(text.slice(4, 6))));
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const pad = (n) => String(n).padStart(2, "0");
@@ -314,6 +324,20 @@ export function create({ app, store, gs, clock }) {
     return gs.labels.findBy("user_email", mailbox).find((l) => l.type === "user" && l.name === name)?.gmail_id ?? null;
   }
 
+  // When a message was received (on the trial's present) and the offset its Date header states it
+  // in. An absolute date carries its own offset; a relative one (`<step>+HH:MM:SS`, which the clock
+  // resolves against the step's end) carries none, so `date_offset` states it, UTC when left out.
+  function dateOf(m, what) {
+    if (clock.isRelative(m.date)) {
+      if (m.date_offset !== undefined && !isRealOffset(m.date_offset)) throw new Error(`gmail ${what}.date_offset ${JSON.stringify(m.date_offset)} ${OFFSET_REFUSAL}`);
+      return { internalMs: Date.parse(clock.iso(m.date)), offsetMinutes: offsetMinutesOf(m.date_offset ?? "Z") };
+    }
+    if (m.date_offset !== undefined) throw new Error(`gmail ${what} states a date_offset beside an absolute date, whose own offset is the Date header's`);
+    const offset = OFFSET.exec(m.date ?? "");
+    if (!offset || Number.isNaN(Date.parse(m.date))) throw new Error(`gmail ${what} has no date with a UTC offset: ${m.date}`);
+    return { internalMs: Date.parse(m.date) + clock.shiftMs, offsetMinutes: offsetMinutesOf(offset[1]) };
+  }
+
   function add(cfg) {
     const requireMailbox = (email, what) => {
       if (!gs.users.findOneBy("email", email)) throw new Error(`gmail ${what} is in mailbox ${email}, which no google user is`);
@@ -338,10 +362,7 @@ export function create({ app, store, gs, clock }) {
       if (byKey.has(m.key)) throw new Error(`gmail ${what} is listed again`);
       requireMailbox(m.mailbox, what);
       for (const field of ["from", "to", "subject", "body"]) if (typeof m[field] !== "string") throw new Error(`gmail ${what} has no ${field}`);
-      const offset = OFFSET.exec(m.date ?? "");
-      if (!offset || Number.isNaN(Date.parse(m.date))) throw new Error(`gmail ${what} has no date with a UTC offset: ${m.date}`);
-      const offsetMinutes = offset[1] === "Z" ? 0 : (offset[2] === "-" ? -1 : 1) * (Number(offset[3]) * 60 + Number(offset[4]));
-      const internalMs = Date.parse(m.date) + clock.shiftMs;
+      const { internalMs, offsetMinutes } = dateOf(m, what);
       let inReplyTo = null;
       let references = null;
       if (m.in_reply_to?.startsWith("<")) inReplyTo = references = m.in_reply_to;
