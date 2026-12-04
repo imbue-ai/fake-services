@@ -1,6 +1,6 @@
 // Faults: a service that misbehaves the way the real one does on a bad day, so a downloader's
-// handling of refusals and failures is exercised rather than assumed. A seed opts in with a `faults`
-// object; without one nothing here applies.
+// handling of refusals and failures is exercised rather than assumed. A seed opts its service in with
+// a `faults` object; a service whose seed has none is never faulted.
 //
 //   {
 //     "after_requests": 50,            // the first N requests to the service are never faulted
@@ -23,8 +23,9 @@
 // The unreadable answer is the same for every service: an HTML page from an edge that could not
 // reach the API, which no JSON parser reads.
 //
-// createFaults({config, now}): `now()` is the launcher's clock in epoch ms. It returns
-// guard(service, shapes), the service with its route faulted (unchanged with no config), and faults,
+// createFaults({configs, now}): `configs` holds each service's schedule by service name, and `now()`
+// is the launcher's clock in epoch ms. It returns guard(service, shapes), the service with its route
+// faulted on its own schedule (unchanged when it has none), and faults,
 // the count of faulted requests by "<service>:<kind>".
 const PERIOD_KEYS = { rate_limit_episode: "rate_limit_episode_every", transient_error: "transient_error_every", unreadable: "unreadable_every" };
 const KNOWN_KEYS = new Set(["after_requests", "rate_limit_episode_seconds", ...Object.values(PERIOD_KEYS)]);
@@ -42,11 +43,12 @@ export function validateFaults(config) {
 const HTML_ERROR = "<!DOCTYPE html>\n<html><head><title>Server Error</title></head><body><h1>Server Error</h1><p>Something went wrong. Please try again.</p></body></html>\n";
 const unreadable = () => new Response(HTML_ERROR, { status: 503, headers: { "content-type": "text/html; charset=utf-8" } });
 
-export function createFaults({ config, now }) {
+export function createFaults({ configs, now }) {
   const faults = {};
   function guard(service, shapes) {
     const faultOf = new WeakMap();
     const faulted = (req) => faultOf.get(req) ?? null;
+    const config = configs[service.name];
     if (!config) return { ...service, faulted };
     let count = 0;
     let episodeEndsMs = null;

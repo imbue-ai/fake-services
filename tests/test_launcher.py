@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import Mapping
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -19,6 +20,7 @@ import httpx2
 import pytest
 
 from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_FAULTS
+from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_GOOGLE_FAULTS
 from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_LINEAR_REQUEST_LIMIT
 from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_RATE_LIMIT_WINDOW_SECONDS
 from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_SHIFT_SECONDS
@@ -3387,12 +3389,13 @@ def _requests(get: Callable[[], httpx2.Response], first: int, last: int) -> list
 
 
 def _up_to_the_episode(
-    get: Callable[[], httpx2.Response], already_made: int = 0
+    get: Callable[[], httpx2.Response],
+    already_made: int = 0,
+    faults: Mapping[str, int] = EXTERNAL_SERVICES_TEST_FAULTS,
 ) -> tuple[list[httpx2.Response], httpx2.Response, httpx2.Response, httpx2.Response]:
-    """Walk EXTERNAL_SERVICES_TEST_FAULTS from request `already_made + 1` of a service's count to the
-    one that opens the rate limit episode: the answers served on the way, then the transient error,
-    the unreadable page and the episode's opener."""
-    faults = EXTERNAL_SERVICES_TEST_FAULTS
+    """Walk a service's schedule from request `already_made + 1` of its count to the one that opens
+    the rate limit episode: the answers served on the way, then the transient error, the unreadable
+    page and the episode's opener."""
     served = _requests(get, already_made + 1, faults["transient_error_every"] - 1)
     transient = get()
     served += _requests(get, faults["transient_error_every"] + 1, faults["unreadable_every"] - 1)
@@ -3440,7 +3443,7 @@ def test_a_seed_with_faults_is_served_misbehaving_on_its_schedule(
     # The post the episode refused never reached the store.
     assert _slack(services, "conversations.history", channel=channel)["messages"] == before
     health = _control(services, "health")
-    assert health["faults"] == faults
+    assert health["faults"] == {"slack": faults, "linear": faults, "google": EXTERNAL_SERVICES_TEST_GOOGLE_FAULTS}
     episode_refusals = 2 + len(refused_asks)
     assert health["faulted"] == {
         "slack:transient_error": 1,
@@ -3459,10 +3462,12 @@ def test_a_seed_with_faults_is_served_misbehaving_on_its_schedule(
 
 
 def test_linear_and_google_misbehave_in_their_own_shapes(faulted_external_services: RunningExternalServices) -> None:
-    """The one schedule applies to every service, each refusing and failing as its vendor does."""
+    """Each service keeps its own seed's schedule, refusing and failing as its vendor does: Linear on
+    the same periods as Slack, Google on periods of its own."""
     services = faulted_external_services
     faults = EXTERNAL_SERVICES_TEST_FAULTS
     seconds = faults["rate_limit_episode_seconds"]
+    google_seconds = EXTERNAL_SERVICES_TEST_GOOGLE_FAULTS["rate_limit_episode_seconds"]
     with httpx2.Client(headers={"Authorization": _LINEAR_TOKEN}) as client:
 
         def post() -> httpx2.Response:
@@ -3475,10 +3480,12 @@ def test_linear_and_google_misbehave_in_their_own_shapes(faulted_external_servic
         def profile() -> httpx2.Response:
             return client.get(services.google_url + "/gmail/v1/users/me/profile")
 
-        google_served, google_failed, google_unreadable, google_refused = _up_to_the_episode(profile)
+        google_served, google_failed, google_unreadable, google_refused = _up_to_the_episode(
+            profile, faults=EXTERNAL_SERVICES_TEST_GOOGLE_FAULTS
+        )
         # A product with no limit of its own is refused in an episode all the same.
         userinfo_refused = _userinfo(services)
-        google_refusals = _until_served(profile, 403, seconds)
+        google_refusals = _until_served(profile, 403, google_seconds)
 
     assert [
         (answer.status_code, answer.text[:80])
@@ -3495,9 +3502,10 @@ def test_linear_and_google_misbehave_in_their_own_shapes(faulted_external_servic
     assert google_unreadable.status_code == 503
     assert google_refused.status_code == 403
     assert google_refused.json()["error"]["errors"][0]["reason"] == "userRateLimitExceeded"
-    assert int(google_refused.headers["retry-after"]) == seconds
+    assert len(google_served) == EXTERNAL_SERVICES_TEST_GOOGLE_FAULTS["rate_limit_episode_every"] - 3
+    assert int(google_refused.headers["retry-after"]) == google_seconds
     assert (userinfo_refused.status_code, userinfo_refused.json()["error"]["status"]) == (429, "RESOURCE_EXHAUSTED")
-    assert 1 <= int(userinfo_refused.headers["retry-after"]) <= seconds
+    assert 1 <= int(userinfo_refused.headers["retry-after"]) <= google_seconds
     faulted = _control(services, "health")["faulted"]
     assert {key: count for key, count in faulted.items() if not key.startswith("slack:")} == {
         "linear:transient_error": 1,
@@ -3512,7 +3520,7 @@ def test_linear_and_google_misbehave_in_their_own_shapes(faulted_external_servic
 def test_a_seed_without_faults_is_served_without_any(external_services: RunningExternalServices) -> None:
     health = _control(external_services, "health")
 
-    assert (health["faults"], health["faulted"]) == (None, {})
+    assert (health["faults"], health["faulted"]) == ({}, {})
     assert all(line["fault"] is None for line in _control(external_services, "log"))
 
 
