@@ -23,6 +23,7 @@ from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_FAULTS
 from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_GOOGLE_FAULTS
 from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_LINEAR_REQUEST_LIMIT
 from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_RATE_LIMIT_WINDOW_SECONDS
+from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_SCHEDULES
 from imbue.minds_evals.conftest import EXTERNAL_SERVICES_TEST_SHIFT_SECONDS
 from imbue.minds_evals.conftest import RunningExternalServices
 from imbue.minds_evals.errors import TaskAuthoringError
@@ -3515,6 +3516,50 @@ def test_linear_and_google_misbehave_in_their_own_shapes(faulted_external_servic
         "google:unreadable": 1,
         "google:rate_limit_episode": 2 + len(google_refusals),
     }
+
+
+def test_each_phase_mark_restarts_the_schedules_and_one_without_faults_clears_them(
+    faulted_external_services: RunningExternalServices,
+) -> None:
+    """A step's schedule counts from its own agent mark, so marking the phase again restarts each
+    service's count; a mark that gives no schedules, as the verification mark does, leaves every
+    service unfaulted."""
+    services = faulted_external_services
+    faults = EXTERNAL_SERVICES_TEST_FAULTS
+    with httpx2.Client(headers=_SLACK_HEADERS) as client:
+
+        def get() -> httpx2.Response:
+            return client.get("{}/api/auth.test".format(services.slack_url))
+
+        before_restart = _requests(get, 1, faults["transient_error_every"] - 1)
+        remark = _mark_phase(services, {"name": "agent", "faults": EXTERNAL_SERVICES_TEST_SCHEDULES})
+        # Request 50 of the trial, but the first of the restarted count: served.
+        after_restart = get()
+        verification = _mark_phase(services, {"name": "verification"})
+        unfaulted = _requests(get, 1, faults["rate_limit_episode_every"])
+
+    assert remark.status_code == 200 and verification.status_code == 200
+    assert all(answer.status_code == 200 and answer.json()["ok"] for answer in before_restart)
+    assert after_restart.status_code == 200 and after_restart.json()["ok"]
+    assert all(answer.status_code == 200 and answer.json()["ok"] for answer in unfaulted)
+    health = _control(services, "health")
+    assert (health["faults"], health["faulted"]) == ({}, {})
+
+
+def test_a_phase_mark_refuses_a_schedule_for_an_unserved_service_or_a_malformed_one(
+    external_services: RunningExternalServices,
+) -> None:
+    unserved = _mark_phase(external_services, {"name": "agent", "faults": {"github": EXTERNAL_SERVICES_TEST_FAULTS}})
+    malformed = _mark_phase(external_services, {"name": "agent", "faults": {"slack": {"crash_every": 1}}})
+    not_an_object = _mark_phase(external_services, {"name": "agent", "faults": []})
+
+    assert (unserved.status_code, unserved.json()["error"]) == (
+        400,
+        'the phase mark gives faults for "github", which is not served',
+    )
+    assert malformed.status_code == 400 and 'unknown key "crash_every"' in malformed.json()["error"]
+    assert not_an_object.status_code == 400
+    assert _control(external_services, "health")["faults"] == {}
 
 
 def test_a_seed_without_faults_is_served_without_any(external_services: RunningExternalServices) -> None:

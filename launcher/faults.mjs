@@ -1,6 +1,6 @@
 // Faults: a service that misbehaves the way the real one does on a bad day, so a downloader's
-// handling of refusals and failures is exercised rather than assumed. A seed opts its service in with
-// a `faults` object; a service whose seed has none is never faulted.
+// handling of refusals and failures is exercised rather than assumed. Each phase mark sets the
+// schedules for the phase it starts, by service; a service without one is not faulted in it.
 //
 //   {
 //     "after_requests": 50,            // the first N requests to the service are never faulted
@@ -12,8 +12,8 @@
 //     "unreadable_every": 700          // every Nth request is answered with an HTML error page, 503
 //   }
 //
-// Every period counts the service's requests in order, so the pattern is fixed for a given request
-// sequence and the same for every trial; 0 or a missing period turns that fault off. A faulted
+// Every period counts the service's requests in order from the mark that set its schedule, so the
+// pattern is fixed for a given request sequence and the same for every trial; 0 or a missing period turns that fault off. A faulted
 // request reaches no service: it draws on no rate limit bucket and changes no store. Like the real
 // thing, an episode's refusals name how long to wait and a transient failure passes on retry.
 //
@@ -23,9 +23,10 @@
 // The unreadable answer is the same for every service: an HTML page from an edge that could not
 // reach the API, which no JSON parser reads.
 //
-// createFaults({configs, now}): `configs` holds each service's schedule by service name, and `now()`
-// is the launcher's clock in epoch ms. It returns guard(service, shapes), the service with its route
-// faulted on its own schedule (unchanged when it has none), and faults,
+// createFaults({now}): `now()` is the launcher's clock in epoch ms. It returns guard(service,
+// shapes), the service with its route faulted on its current schedule; setSchedules(configs), which
+// replaces every service's schedule by service name and restarts its count; schedules(), the current
+// ones; and faults,
 // the count of faulted requests by "<service>:<kind>".
 const PERIOD_KEYS = { rate_limit_episode: "rate_limit_episode_every", transient_error: "transient_error_every", unreadable: "unreadable_every" };
 const KNOWN_KEYS = new Set(["after_requests", "rate_limit_episode_seconds", ...Object.values(PERIOD_KEYS)]);
@@ -43,17 +44,18 @@ export function validateFaults(config) {
 const HTML_ERROR = "<!DOCTYPE html>\n<html><head><title>Server Error</title></head><body><h1>Server Error</h1><p>Something went wrong. Please try again.</p></body></html>\n";
 const unreadable = () => new Response(HTML_ERROR, { status: 503, headers: { "content-type": "text/html; charset=utf-8" } });
 
-export function createFaults({ configs, now }) {
+export function createFaults({ now }) {
   const faults = {};
+  // Each service's schedule and where it stands in it, by service name; a service without an entry
+  // is not faulted. setSchedules replaces them all and restarts every count.
+  let states = new Map();
+  function setSchedules(configs) {
+    states = new Map(Object.entries(configs).map(([name, config]) => [name, { config, count: 0, episodeEndsMs: null }]));
+  }
+  const schedules = () => Object.fromEntries([...states].map(([name, state]) => [name, state.config]));
   function guard(service, shapes) {
     const faultOf = new WeakMap();
     const faulted = (req) => faultOf.get(req) ?? null;
-    const config = configs[service.name];
-    if (!config) return { ...service, faulted };
-    let count = 0;
-    let episodeEndsMs = null;
-    const period = (kind) => config[PERIOD_KEYS[kind]] ?? 0;
-    const due = (kind) => period(kind) > 0 && count % period(kind) === 0;
     function fault(req, kind, response) {
       const key = `${service.name}:${kind}`;
       faults[key] = (faults[key] ?? 0) + 1;
@@ -61,14 +63,19 @@ export function createFaults({ configs, now }) {
       return response;
     }
     async function route(req, url) {
-      count += 1;
-      if (count <= (config.after_requests ?? 0)) return service.route(req, url);
+      const state = states.get(service.name);
+      if (!state) return service.route(req, url);
+      const { config } = state;
+      const period = (kind) => config[PERIOD_KEYS[kind]] ?? 0;
+      const due = (kind) => period(kind) > 0 && state.count % period(kind) === 0;
+      state.count += 1;
+      if (state.count <= (config.after_requests ?? 0)) return service.route(req, url);
       const t = now();
-      if (episodeEndsMs !== null && t < episodeEndsMs)
-        return fault(req, "rate_limit_episode", shapes.rateLimited(req, url, Math.max(1, Math.ceil((episodeEndsMs - t) / 1000))));
-      episodeEndsMs = null;
+      if (state.episodeEndsMs !== null && t < state.episodeEndsMs)
+        return fault(req, "rate_limit_episode", shapes.rateLimited(req, url, Math.max(1, Math.ceil((state.episodeEndsMs - t) / 1000))));
+      state.episodeEndsMs = null;
       if (due("rate_limit_episode")) {
-        episodeEndsMs = t + config.rate_limit_episode_seconds * 1000;
+        state.episodeEndsMs = t + config.rate_limit_episode_seconds * 1000;
         return fault(req, "rate_limit_episode", shapes.rateLimited(req, url, config.rate_limit_episode_seconds));
       }
       if (due("transient_error")) return fault(req, "transient_error", shapes.transientError(req, url));
@@ -77,5 +84,5 @@ export function createFaults({ configs, now }) {
     }
     return { ...service, route, faulted };
   }
-  return { guard, faults };
+  return { guard, faults, setSchedules, schedules };
 }
