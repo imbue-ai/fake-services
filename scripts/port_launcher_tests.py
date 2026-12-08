@@ -11,7 +11,6 @@ launcher and have no place here; they are cut by name. Other tests post an
 update through those checks as well as to the launcher; here they post it to
 the launcher alone (SEED_CHECKS)."""
 
-import re
 import sys
 from pathlib import Path
 
@@ -25,6 +24,7 @@ import json
 import time
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import Mapping
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -36,8 +36,10 @@ import httpx
 import pytest
 
 from conftest import TEST_FAULTS
+from conftest import TEST_GOOGLE_FAULTS
 from conftest import TEST_LINEAR_REQUEST_LIMIT
 from conftest import TEST_RATE_LIMIT_WINDOW_SECONDS
+from conftest import TEST_SCHEDULES
 from conftest import TEST_SHIFT_SECONDS
 from conftest import RunningFakes
 from conftest import fixture_document
@@ -71,6 +73,8 @@ REPLACEMENTS = [
     ("EXTERNAL_SERVICES_TEST_LINEAR_REQUEST_LIMIT", "TEST_LINEAR_REQUEST_LIMIT"),
     ("EXTERNAL_SERVICES_TEST_SHIFT_SECONDS", "TEST_SHIFT_SECONDS"),
     ("EXTERNAL_SERVICES_TEST_FAULTS", "TEST_FAULTS"),
+    ("EXTERNAL_SERVICES_TEST_GOOGLE_FAULTS", "TEST_GOOGLE_FAULTS"),
+    ("EXTERNAL_SERVICES_TEST_SCHEDULES", "TEST_SCHEDULES"),
     ("external_services", "fakes"),
 ]
 

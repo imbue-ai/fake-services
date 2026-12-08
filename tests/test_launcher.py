@@ -6,6 +6,7 @@ import json
 import time
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import Mapping
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -17,8 +18,10 @@ import httpx
 import pytest
 
 from conftest import TEST_FAULTS
+from conftest import TEST_GOOGLE_FAULTS
 from conftest import TEST_LINEAR_REQUEST_LIMIT
 from conftest import TEST_RATE_LIMIT_WINDOW_SECONDS
+from conftest import TEST_SCHEDULES
 from conftest import TEST_SHIFT_SECONDS
 from conftest import RunningFakes
 from conftest import fixture_document
@@ -3009,12 +3012,13 @@ def _requests(get: Callable[[], httpx.Response], first: int, last: int) -> list[
 
 
 def _up_to_the_episode(
-    get: Callable[[], httpx.Response], already_made: int = 0
+    get: Callable[[], httpx.Response],
+    already_made: int = 0,
+    faults: Mapping[str, int] = TEST_FAULTS,
 ) -> tuple[list[httpx.Response], httpx.Response, httpx.Response, httpx.Response]:
-    """Walk TEST_FAULTS from request `already_made + 1` of a service's count to the
-    one that opens the rate limit episode: the answers served on the way, then the transient error,
-    the unreadable page and the episode's opener."""
-    faults = TEST_FAULTS
+    """Walk a service's schedule from request `already_made + 1` of its count to the one that opens
+    the rate limit episode: the answers served on the way, then the transient error, the unreadable
+    page and the episode's opener."""
     served = _requests(get, already_made + 1, faults["transient_error_every"] - 1)
     transient = get()
     served += _requests(get, faults["transient_error_every"] + 1, faults["unreadable_every"] - 1)
@@ -3062,7 +3066,7 @@ def test_a_seed_with_faults_is_served_misbehaving_on_its_schedule(
     # The post the episode refused never reached the store.
     assert _slack(services, "conversations.history", channel=channel)["messages"] == before
     health = _control(services, "health")
-    assert health["faults"] == faults
+    assert health["faults"] == {"slack": faults, "linear": faults, "google": TEST_GOOGLE_FAULTS}
     episode_refusals = 2 + len(refused_asks)
     assert health["faulted"] == {
         "slack:transient_error": 1,
@@ -3081,10 +3085,12 @@ def test_a_seed_with_faults_is_served_misbehaving_on_its_schedule(
 
 
 def test_linear_and_google_misbehave_in_their_own_shapes(faulted_fakes: RunningFakes) -> None:
-    """The one schedule applies to every service, each refusing and failing as its vendor does."""
+    """Each service keeps its own seed's schedule, refusing and failing as its vendor does: Linear on
+    the same periods as Slack, Google on periods of its own."""
     services = faulted_fakes
     faults = TEST_FAULTS
     seconds = faults["rate_limit_episode_seconds"]
+    google_seconds = TEST_GOOGLE_FAULTS["rate_limit_episode_seconds"]
     with httpx.Client(headers={"Authorization": _LINEAR_TOKEN}) as client:
 
         def post() -> httpx.Response:
@@ -3097,10 +3103,12 @@ def test_linear_and_google_misbehave_in_their_own_shapes(faulted_fakes: RunningF
         def profile() -> httpx.Response:
             return client.get(services.google_url + "/gmail/v1/users/me/profile")
 
-        google_served, google_failed, google_unreadable, google_refused = _up_to_the_episode(profile)
+        google_served, google_failed, google_unreadable, google_refused = _up_to_the_episode(
+            profile, faults=TEST_GOOGLE_FAULTS
+        )
         # A product with no limit of its own is refused in an episode all the same.
         userinfo_refused = _userinfo(services)
-        google_refusals = _until_served(profile, 403, seconds)
+        google_refusals = _until_served(profile, 403, google_seconds)
 
     assert [
         (answer.status_code, answer.text[:80])
@@ -3117,9 +3125,10 @@ def test_linear_and_google_misbehave_in_their_own_shapes(faulted_fakes: RunningF
     assert google_unreadable.status_code == 503
     assert google_refused.status_code == 403
     assert google_refused.json()["error"]["errors"][0]["reason"] == "userRateLimitExceeded"
-    assert int(google_refused.headers["retry-after"]) == seconds
+    assert len(google_served) == TEST_GOOGLE_FAULTS["rate_limit_episode_every"] - 3
+    assert int(google_refused.headers["retry-after"]) == google_seconds
     assert (userinfo_refused.status_code, userinfo_refused.json()["error"]["status"]) == (429, "RESOURCE_EXHAUSTED")
-    assert 1 <= int(userinfo_refused.headers["retry-after"]) <= seconds
+    assert 1 <= int(userinfo_refused.headers["retry-after"]) <= google_seconds
     faulted = _control(services, "health")["faulted"]
     assert {key: count for key, count in faulted.items() if not key.startswith("slack:")} == {
         "linear:transient_error": 1,
@@ -3131,10 +3140,54 @@ def test_linear_and_google_misbehave_in_their_own_shapes(faulted_fakes: RunningF
     }
 
 
+def test_each_phase_mark_restarts_the_schedules_and_one_without_faults_clears_them(
+    faulted_fakes: RunningFakes,
+) -> None:
+    """A step's schedule counts from its own agent mark, so marking the phase again restarts each
+    service's count; a mark that gives no schedules, as the verification mark does, leaves every
+    service unfaulted."""
+    services = faulted_fakes
+    faults = TEST_FAULTS
+    with httpx.Client(headers=_SLACK_HEADERS) as client:
+
+        def get() -> httpx.Response:
+            return client.get("{}/api/auth.test".format(services.slack_url))
+
+        before_restart = _requests(get, 1, faults["transient_error_every"] - 1)
+        remark = _mark_phase(services, {"name": "agent", "faults": TEST_SCHEDULES})
+        # Request 50 of the trial, but the first of the restarted count: served.
+        after_restart = get()
+        verification = _mark_phase(services, {"name": "verification"})
+        unfaulted = _requests(get, 1, faults["rate_limit_episode_every"])
+
+    assert remark.status_code == 200 and verification.status_code == 200
+    assert all(answer.status_code == 200 and answer.json()["ok"] for answer in before_restart)
+    assert after_restart.status_code == 200 and after_restart.json()["ok"]
+    assert all(answer.status_code == 200 and answer.json()["ok"] for answer in unfaulted)
+    health = _control(services, "health")
+    assert (health["faults"], health["faulted"]) == ({}, {})
+
+
+def test_a_phase_mark_refuses_a_schedule_for_an_unserved_service_or_a_malformed_one(
+    fakes: RunningFakes,
+) -> None:
+    unserved = _mark_phase(fakes, {"name": "agent", "faults": {"github": TEST_FAULTS}})
+    malformed = _mark_phase(fakes, {"name": "agent", "faults": {"slack": {"crash_every": 1}}})
+    not_an_object = _mark_phase(fakes, {"name": "agent", "faults": []})
+
+    assert (unserved.status_code, unserved.json()["error"]) == (
+        400,
+        'the phase mark gives faults for "github", which is not served',
+    )
+    assert malformed.status_code == 400 and 'unknown key "crash_every"' in malformed.json()["error"]
+    assert not_an_object.status_code == 400
+    assert _control(fakes, "health")["faults"] == {}
+
+
 def test_a_seed_without_faults_is_served_without_any(fakes: RunningFakes) -> None:
     health = _control(fakes, "health")
 
-    assert (health["faults"], health["faulted"]) == (None, {})
+    assert (health["faults"], health["faulted"]) == ({}, {})
     assert all(line["fault"] is None for line in _control(fakes, "log"))
 
 
