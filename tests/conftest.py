@@ -48,7 +48,7 @@ TEST_FAULTS: Final[dict[str, int]] = {
     "transient_error_every": 50,
     "unreadable_every": 60,
 }
-# The Google schedule in the faulted fakes, on other periods than the rest, so a test can tell that
+# The Google schedule in the faulted fixture, on other periods than the rest, so a test can tell that
 # each service keeps its own; its faults fall well before the next ones after its episode.
 TEST_GOOGLE_FAULTS: Final[dict[str, int]] = {
     "after_requests": 1,

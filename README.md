@@ -106,8 +106,8 @@ A seed is one JSON object. Beside the service's own content it states:
 - `rate_limits` (optional): `"real"` (the default) or `"none"`. See [Rate limits and
   faults](#rate-limits-and-faults).
 
-A seed may not state `faults`; the launcher refuses one that does. A fault schedule is given per
-service in a phase mark; see [Rate limits and faults](#rate-limits-and-faults).
+A seed states no `faults`: the launcher refuses one that does. A fault schedule is given by a phase
+mark; see [Rate limits and faults](#rate-limits-and-faults).
 
 Every served service must state the same `anchor`, `time_shift` and `rate_limits`: records
 of one service refer to dates in another, so they keep one clock, and a caller is written for the
@@ -188,16 +188,15 @@ limit, is logged with the limit that refused it, and is counted under `rate_limi
 headers. The limits, with the documentation and measurements they come from, are each module's
 `limits` export.
 
-A phase mark (`POST /_control/phase`) may give each service a fault schedule, and that service then
-misbehaves on it until the next mark: counting its requests from the mark, after the first
-`after_requests`, every `rate_limit_episode_every`th request opens an episode of
+A phase mark (`POST /_control/phase`) may give a fault schedule to each service by name, and that
+service then misbehaves on it until the next mark: after the first `after_requests` of its requests
+since the mark, every `rate_limit_episode_every`th request opens an episode of
 `rate_limit_episode_seconds` in which every request is refused as rate limited with `Retry-After`,
 every `transient_error_every`th is answered with the service's own transient server error, and every
 `unreadable_every`th with an HTML error page. A faulted request reaches no service and is marked
-`fault` in the access log and counted under `faulted`. See the header of
-[`launcher/faults.mjs`](launcher/faults.mjs). Each service keeps its own schedule and count, and every
-mark replaces all of them, so a mark without `faults` turns every fault off. The health and state
-answers report the running phase's schedules under `faults`, by service.
+`fault` in the access log and counted under `faulted`. Each mark replaces every schedule and
+restarts each count, so a mark that gives a service no schedule runs it unfaulted, and the first
+phase, before any mark, has none. See the header of [`launcher/faults.mjs`](launcher/faults.mjs).
 
 ## What the fakes serve
 
@@ -222,12 +221,12 @@ unknown path there.
 
 | endpoint | answer |
 |---|---|
-| `GET /_control/health` | `{ok, shift_ms, start_at, last_request_at, step_ends, rate_limits, faults, faulted, services, counts, unsupported_calls, rate_limited, phase, phases}`: the record counts and requests per service, the totals by key, and per phase the counts of the requests made in it alone. |
+| `GET /_control/health` | `{ok, shift_ms, start_at, last_request_at, step_ends, rate_limits, faults, faulted, services, counts, unsupported_calls, rate_limited, phase, phases}`: `faults` the running phase's schedules by service, the record counts and requests per service, the totals by key, and per phase the counts of the requests made in it alone. |
 | `GET /_control/state` | The stores of the served services, every token redacted, with the health's counts. |
 | `GET /_control/changes` | What the running phase did to the stores: per service and collection the records added, changed and removed since the phase was marked, the phase's requests other than GET by `<METHOD> <host><path>`, and every request of the phase by service. |
 | `GET /_control/log` | The access log so far, as a JSON array. |
 | `POST /_control/records/<service>[?after=<step>]` | Adds an [update](#updates). Answers `{ok: true, added, counts}`, a 400 `{ok: false, error, counts}`, or a 409 with `retry_after_seconds`. |
-| `POST /_control/phase` | `{"name": <phase>, "faults": {<service>: <schedule>}}`: every request from now on is logged and counted in that phase (`agent` until one is marked), and the changes are counted from here. The name is a lowercase identifier. Each served service named in `faults` (optional) is faulted on its schedule, counted from this mark; the others are not faulted. Answers `{ok, phase, previous}`, or a 400 for a malformed schedule or one for a service not served. |
+| `POST /_control/phase` | `{"name": <phase>, "faults": {<service>: <schedule>}}`: every request from now on is logged and counted in that phase (`agent` until one is marked), and the changes are counted from here. Each service `faults` names (optional) is faulted on its schedule until the next mark, and the rest are not. The name is a lowercase identifier. Answers `{ok, phase, previous}`. |
 
 ## The access log
 

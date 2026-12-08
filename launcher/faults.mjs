@@ -13,8 +13,9 @@
 //   }
 //
 // Every period counts the service's requests in order from the mark that set its schedule, so the
-// pattern is fixed for a given request sequence and the same for every run; 0 or a missing period turns that fault off. A faulted
-// request reaches no service: it draws on no rate limit bucket and changes no store. Like the real
+// pattern is fixed for a given request sequence and the same for every run; 0 or a missing period
+// turns that fault off. A faulted request reaches no service: it draws on no rate limit bucket and
+// changes no store. Like the real
 // thing, an episode's refusals name how long to wait and a transient failure passes on retry.
 //
 // What a refusal and a transient error look like is each service's (its module's `faults` export):

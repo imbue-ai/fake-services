@@ -11,7 +11,6 @@ launcher and have no place here; they are cut by name. Other tests post an
 update through those checks as well as to the launcher; here they post it to
 the launcher alone (SEED_CHECKS)."""
 
-import re
 import sys
 from pathlib import Path
 
