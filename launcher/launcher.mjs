@@ -1,7 +1,6 @@
-// Fake Slack, Linear and Google, each served on a loopback port of its own by one Node process, for
-// testing a program that reads the real services: it makes its requests to the real URLs, and
-// something in front of it (curl_shim.sh, or whatever the program lets its HTTP client be pointed
-// with) sends them to these ports.
+// External data services for a minds-evals trial: fake Slack, Linear and Google, each served on a
+// loopback port of its own by one Node process in the eval box. The workspace reaches them through
+// the latchkey gateway, whose curl the driver points at these ports for the real hosts.
 //
 // A service is served when the seed directory holds its file (slack.json, linear.json, google.json).
 // Each service is a module beside this file (slack.mjs, linear.mjs, google.mjs) that exports:
@@ -14,7 +13,7 @@
 //                     snapshot of it, so one that fails leaves the store as it was
 //     tokenUsers      Map of each token the seed names to the user it belongs to
 //     add(records)    places a seed's or an update's records, throws on one it cannot place, dates
-//                     every record from the seed's own dates (never this process's clock), and returns
+//                     every record from the seed's own dates (never the box's clock), and returns
 //                     what it added
 //     route(req, url) answers a request for one of its API hosts
 //     notFound(url)   what a request for another host is answered with
@@ -29,11 +28,11 @@
 // This file settles the one clock every service keeps, seeds and serves the services, rate-limits
 // them (rate_limits.mjs), logs every request (access_log.mjs) and answers the control endpoints.
 //
-// What the fakes add to the @emulators packages:
+// What a trial gets on top of the @emulators packages:
 //   - a seed's records carry absolute timestamps. With `"time_shift": "none"` (the default) they are
 //     served as written; with `"time_shift": "to_trial_start"` every one is shifted by
 //     (start - anchor) rounded down to whole days on load, so the data ends within the day before
-//     the launcher's start whenever it runs, on the weekdays and at the times of day it was
+//     the trial's start whenever the trial runs, on the weekdays and at the times of day it was
 //     written for
 //   - an update may write an instant as a relative timestamp, `<step>+HH:MM:SS` with an optional
 //     fraction of up to six digits: that long after the last request any fake served while that step
@@ -41,13 +40,15 @@
 //     step's last look and the later step's first, whatever the shift; a later update names an
 //     earlier step to refer to a record the update after it added. An update whose newest instant is
 //     still in the future is refused with how long to wait
-//   - no record carries this process's clock: a date the seed does not state is derived from the seed's
+//   - no record carries the box's clock: a date the seed does not state is derived from the seed's
 //     own records (each module's settle step)
 //   - only the seed's tokens authenticate, and the stores start empty: the emulators' own default
 //     workspace is never loaded
-//   - with a `faults` object a service misbehaves on a fixed schedule, as the real one does on a bad
-//     day: a rate limit episode with Retry-After, the service's own transient error, an HTML error
-//     page (faults.mjs); a faulted request reaches no service and is marked `fault` in the access log
+//   - a phase mark may give services a fault schedule for that phase, and then each misbehaves on its
+//     own as the real one does on a bad day: a rate limit episode with Retry-After, the service's own
+//     transient error, an HTML error page (faults.mjs); a service without a schedule in the running
+//     phase is not faulted, and a faulted request reaches no service and is marked `fault` in the
+//     access log
 //   - with `"rate_limits": "real"` (the default) each service refuses a caller who outruns the limits
 //     the real service documents, as the real service refuses it, and adds the real service's rate
 //     limit headers to its answers; with `"rate_limits": "none"` nothing is limited
@@ -66,7 +67,8 @@
 //                                     faults, faulted, services, counts, unsupported_calls, rate_limited,
 //                                     phase, phases};
 //                                     step_ends holds {last_request_at, recorded_at} per finished step;
-//                                     faults is the seeds' schedule (null without one); counts.requests,
+//                                     faults is the running phase's schedule by service, leaving out
+//                                     a service that has none; counts.requests,
 //                                     unsupported_calls, rate_limited and faulted are the totals,
 //                                     rate_limited counting refused requests by "<service>:<bucket>" and
 //                                     faulted the requests a fault answered by "<service>:<kind>";
@@ -75,17 +77,23 @@
 //   GET  /_control/state              the stores of the served services, tokens redacted, with the
 //                                     health's timing, faults, counts, rate_limited, faulted and phases
 //   GET  /_control/changes            what the running phase did to the stores, tokens redacted:
-//                                     {phase, since, shift_ms, changes, calls, keyed, previous_phase}.
+//                                     {phase, since, shift_ms, changes, calls, requests, keyed,
+//                                     previous_phase}.
 //                                     changes[<service>][<collection>] holds {added, changed, removed}
 //                                     against the stores as the phase's mark found them (a changed
 //                                     record as {before, after}; a collection nothing touched is left
 //                                     out); calls counts the phase's requests other than GET by
-//                                     "<METHOD> <host><path>"; keyed[<service>][<collection>] lists
-//                                     the records a seed or an update gave a key; previous_phase is
-//                                     {phase, since, calls} of the phase before, null in the first
-//   POST /_control/phase              {"name": <phase>}: every request from now on is logged and
-//                                     counted in that phase ("agent" until one is marked), and the
-//                                     changes are counted from here; answers {ok, phase, previous}
+//                                     "<METHOD> <host><path>"; requests counts every request of the
+//                                     phase, reads, refused and faulted ones included, by service;
+//                                     keyed[<service>][<collection>] lists the records a seed or an
+//                                     update gave a key; previous_phase is {phase, since, calls,
+//                                     requests} of the phase before, null in the first
+//   POST /_control/phase              {"name": <phase>, "faults": {<service>: <schedule>}}: every
+//                                     request from now on is logged and counted in that phase
+//                                     ("agent" until one is marked), the changes are counted from
+//                                     here, and each service named in faults (optional) is faulted on
+//                                     its schedule counted from here, the others not at all; answers
+//                                     {ok, phase, previous}
 //   POST /_control/records/<service>?after=<step>
 //                                     add an update to a served service (its seed's record collections,
 //                                     same time shift) that follows the named step, whose end the
@@ -130,16 +138,8 @@ for (const name of served)
     fail(`the ${name} seed's anchor, time_shift and rate_limits differ from the ${served[0]} seed's`);
 if (!["to_trial_start", "none"].includes(timeShift(first))) fail(`time_shift ${JSON.stringify(first.time_shift)} is neither "to_trial_start" nor "none"`);
 if (!["real", "none"].includes(rateLimitsOf(first))) fail(`rate_limits ${JSON.stringify(first.rate_limits)} is neither "real" nor "none"`);
-// Faults are a setting of the whole launcher, like the rate limits: one seed states them and the rest
-// state the same or none.
-for (const name of served) {
-  const problem = validateFaults(seeds[name].faults);
-  if (problem) fail(`the ${name} seed's ${problem}`);
-}
-const stating = served.filter((name) => seeds[name].faults !== undefined);
-for (const name of stating)
-  if (JSON.stringify(seeds[name].faults) !== JSON.stringify(seeds[stating[0]].faults)) fail(`the ${name} seed's faults differ from the ${stating[0]} seed's`);
-const faults = stating.length ? seeds[stating[0]].faults : undefined;
+// A fault schedule belongs to a phase, set by its mark, so a seed states none.
+for (const name of served) if (seeds[name].faults !== undefined) fail(`the ${name} seed states faults, and a schedule is given by the phase mark of each step`);
 const rateLimitWindowSeconds = env.RATE_LIMIT_WINDOW_SECONDS ? Number(env.RATE_LIMIT_WINDOW_SECONDS) : undefined;
 if (Number.isNaN(rateLimitWindowSeconds) || rateLimitWindowSeconds <= 0) fail(`RATE_LIMIT_WINDOW_SECONDS ${JSON.stringify(env.RATE_LIMIT_WINDOW_SECONDS)} is not a positive number`);
 let bucketLimits;
@@ -160,7 +160,7 @@ const launchedAtMs = Date.now();
 const startMs = Number(env.START_MS ?? launchedAtMs);
 const DAY_MS = 24 * 60 * 60 * 1000;
 const shiftMs = timeShift(first) === "none" ? 0 : Math.floor((startMs - anchorMs) / DAY_MS) * DAY_MS;
-// The process's clock as the present: the start, advanced by the wall clock since.
+// The process's clock as the trial's present: the start, advanced by the wall clock since.
 const toPresent = (processMs) => startMs + (processMs - launchedAtMs);
 // A relative timestamp: `<step>+HH:MM:SS`, with an optional fraction of up to six digits, counted
 // from the last request any fake served while that step ran. Null for anything else, an absolute
@@ -172,7 +172,7 @@ function parseRelative(value) {
   const [, step, h, min, s, frac = ""] = m;
   return { step, seconds: (Number(h) * 60 + Number(min)) * 60 + Number(s), fraction: frac.padEnd(6, "0"), text: value };
 }
-// When each finished step's last request was served (on the present), recorded as the next
+// When each finished step's last request was served (on the trial's present), recorded as the next
 // step's update arrives naming it, with when it was recorded; and the step an update under way follows,
 // whose last request is known before its entry is made.
 const stepEnds = {};
@@ -234,7 +234,7 @@ for (const module of MODULES) {
 }
 const log = createAccessLog(env.ACCESS_LOG, Object.values(services));
 const limiter = createRateLimits({ enabled: rateLimitsOf(first) === "real", now: clock.now, windowSeconds: rateLimitWindowSeconds, bucketLimits });
-const faulter = createFaults({ config: faults, now: clock.now });
+const faulter = createFaults({ now: clock.now });
 // A faulted request is answered before the limiter sees it, as the real service's edge answers before
 // its API does, so it draws on no bucket.
 const limitedServices = Object.fromEntries(MODULES.filter((m) => services[m.name]).map((m) => [m.name, faulter.guard(limiter.guard(services[m.name], m.limits), m.faults)]));
@@ -242,7 +242,7 @@ const limitedServices = Object.fromEntries(MODULES.filter((m) => services[m.name
 const redacted = (snapshot) => JSON.parse(JSON.stringify(snapshot, (k, v) => (k === "token" || k === "client_secret" || k === "refresh_token" ? "[redacted]" : v)));
 const collectionsOf = (name) => Object.entries(redacted(services[name].store.snapshot()).collections).map(([collection, { items }]) => [collection, items]);
 const textById = (items) => new Map(items.map((item) => [item.id, JSON.stringify(item)]));
-// The phase the launcher is in and the one before it: when each was marked, how long the access log was
+// The phase the trial is in and the one before it: when each was marked, how long the access log was
 // then, and for the running one every record by id as its JSON text, which is what a record is
 // compared by.
 const spans = [];
@@ -261,6 +261,13 @@ function callsIn(span, next) {
     calls[key] = (calls[key] ?? 0) + 1;
   }
   return calls;
+}
+// Every request of a span by service, reads and refused or faulted ones included, with a served
+// service the span did not reach at 0.
+function requestsIn(span, next) {
+  const requests = Object.fromEntries(served.map((name) => [name, 0]));
+  for (const line of log.lines.slice(span.firstLine, next?.firstLine)) requests[line.service] = (requests[line.service] ?? 0) + 1;
+  return requests;
 }
 function changesAnswer() {
   const running = spans.at(-1);
@@ -284,8 +291,9 @@ function changesAnswer() {
     shift_ms: shiftMs,
     changes,
     calls: callsIn(running),
+    requests: requestsIn(running),
     keyed,
-    previous_phase: previous ? { phase: previous.phase, since: previous.since, calls: callsIn(previous, running) } : null,
+    previous_phase: previous ? { phase: previous.phase, since: previous.since, calls: callsIn(previous, running), requests: requestsIn(previous, running) } : null,
   };
 }
 
@@ -303,7 +311,7 @@ const timing = () => ({
 async function control(req) {
   const url = new URL(req.url);
   if (url.pathname === "/_control/health")
-    return Response.json({ ok: true, shift_ms: shiftMs, ...timing(), rate_limits: rateLimitsOf(first), faults: faults ?? null, faulted: faulter.faults, services: served, counts: counts(), unsupported_calls: log.unsupportedCalls, rate_limited: limiter.rateLimited, phase: log.phase(), phases: log.phases });
+    return Response.json({ ok: true, shift_ms: shiftMs, ...timing(), rate_limits: rateLimitsOf(first), faults: faulter.schedules(), faulted: faulter.faults, services: served, counts: counts(), unsupported_calls: log.unsupportedCalls, rate_limited: limiter.rateLimited, phase: log.phase(), phases: log.phases });
   if (url.pathname === "/_control/log") return Response.json(log.lines);
   if (url.pathname === "/_control/changes") return Response.json(changesAnswer());
   if (url.pathname === "/_control/state") {
@@ -312,7 +320,7 @@ async function control(req) {
       shift_ms: shiftMs,
       ...timing(),
       rate_limits: rateLimitsOf(first),
-      faults: faults ?? null,
+      faults: faulter.schedules(),
       faulted: faulter.faults,
       counts: counts(),
       unsupported_calls: log.unsupportedCalls,
@@ -324,15 +332,23 @@ async function control(req) {
   }
   if (url.pathname === "/_control/phase" && req.method === "POST") {
     let name;
+    let faults;
     try {
-      ({ name } = await req.json());
+      ({ name, faults = {} } = await req.json());
     } catch {
       return Response.json({ ok: false, error: "the phase mark is not JSON" }, { status: 400 });
     }
     // A phase names a key of the health's phases, so it is kept to a plain identifier.
     if (typeof name !== "string" || !/^[a-z][a-z0-9_]*$/.test(name)) return Response.json({ ok: false, error: `the phase name ${JSON.stringify(name)} is not a lowercase identifier` }, { status: 400 });
+    if (typeof faults !== "object" || faults === null || Array.isArray(faults)) return Response.json({ ok: false, error: "the phase mark's faults is not an object of schedules by service" }, { status: 400 });
+    for (const [service, schedule] of Object.entries(faults)) {
+      if (!served.includes(service)) return Response.json({ ok: false, error: `the phase mark gives faults for ${JSON.stringify(service)}, which is not served` }, { status: 400 });
+      const problem = validateFaults(schedule);
+      if (problem) return Response.json({ ok: false, error: `the phase mark's ${service} ${problem}` }, { status: 400 });
+    }
     const previous = log.setPhase(name);
     beginSpan(name);
+    faulter.setSchedules(faults);
     return Response.json({ ok: true, phase: name, previous });
   }
   const records = url.pathname.match(/^\/_control\/records\/([a-z]+)$/);
@@ -366,7 +382,7 @@ async function control(req) {
       const wait = Math.ceil((newestMs - nowMs) / 1000);
       return Response.json({ ok: false, error: `the update's newest instant is ${wait} s in the future; apply it once the step's wait has passed`, retry_after_seconds: wait, after_last_request_at: iso(endMs), now: iso(nowMs), newest: iso(newestMs), counts: counts() }, { status: 409 });
     }
-    // An update lands whole or not at all: a half-applied one would leave the fake on data nobody
+    // An update lands whole or not at all: a half-applied one would leave the trial on data nobody
     // authored. The snapshot holds the live records, which an update may write to in place, so it is
     // kept as text.
     const before = JSON.stringify(services[name].store.snapshot());
