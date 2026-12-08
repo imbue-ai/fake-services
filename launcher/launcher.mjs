@@ -45,9 +45,11 @@
 //     own records (each module's settle step)
 //   - only the seed's tokens authenticate, and the stores start empty: the emulators' own default
 //     workspace is never loaded
-//   - with a `faults` object a service misbehaves on a fixed schedule, as the real one does on a bad
-//     day: a rate limit episode with Retry-After, the service's own transient error, an HTML error
-//     page (faults.mjs); a faulted request reaches no service and is marked `fault` in the access log
+//   - a phase mark may give services a fault schedule for that phase, and then each misbehaves on its
+//     own as the real one does on a bad day: a rate limit episode with Retry-After, the service's own
+//     transient error, an HTML error page (faults.mjs); a service without a schedule in the running
+//     phase is not faulted, and a faulted request reaches no service and is marked `fault` in the
+//     access log
 //   - with `"rate_limits": "real"` (the default) each service refuses a caller who outruns the limits
 //     the real service documents, as the real service refuses it, and adds the real service's rate
 //     limit headers to its answers; with `"rate_limits": "none"` nothing is limited
@@ -66,7 +68,8 @@
 //                                     faults, faulted, services, counts, unsupported_calls, rate_limited,
 //                                     phase, phases};
 //                                     step_ends holds {last_request_at, recorded_at} per finished step;
-//                                     faults is the seeds' schedule (null without one); counts.requests,
+//                                     faults is the running phase's schedule by service, leaving out
+//                                     a service that has none; counts.requests,
 //                                     unsupported_calls, rate_limited and faulted are the totals,
 //                                     rate_limited counting refused requests by "<service>:<bucket>" and
 //                                     faulted the requests a fault answered by "<service>:<kind>";
@@ -86,9 +89,12 @@
 //                                     keyed[<service>][<collection>] lists the records a seed or an
 //                                     update gave a key; previous_phase is {phase, since, calls,
 //                                     requests} of the phase before, null in the first
-//   POST /_control/phase              {"name": <phase>}: every request from now on is logged and
-//                                     counted in that phase ("agent" until one is marked), and the
-//                                     changes are counted from here; answers {ok, phase, previous}
+//   POST /_control/phase              {"name": <phase>, "faults": {<service>: <schedule>}}: every
+//                                     request from now on is logged and counted in that phase
+//                                     ("agent" until one is marked), the changes are counted from
+//                                     here, and each service named in faults (optional) is faulted on
+//                                     its schedule counted from here, the others not at all; answers
+//                                     {ok, phase, previous}
 //   POST /_control/records/<service>?after=<step>
 //                                     add an update to a served service (its seed's record collections,
 //                                     same time shift) that follows the named step, whose end the
@@ -133,16 +139,8 @@ for (const name of served)
     fail(`the ${name} seed's anchor, time_shift and rate_limits differ from the ${served[0]} seed's`);
 if (!["to_trial_start", "none"].includes(timeShift(first))) fail(`time_shift ${JSON.stringify(first.time_shift)} is neither "to_trial_start" nor "none"`);
 if (!["real", "none"].includes(rateLimitsOf(first))) fail(`rate_limits ${JSON.stringify(first.rate_limits)} is neither "real" nor "none"`);
-// Faults are a setting of the whole launcher, like the rate limits: one seed states them and the rest
-// state the same or none.
-for (const name of served) {
-  const problem = validateFaults(seeds[name].faults);
-  if (problem) fail(`the ${name} seed's ${problem}`);
-}
-const stating = served.filter((name) => seeds[name].faults !== undefined);
-for (const name of stating)
-  if (JSON.stringify(seeds[name].faults) !== JSON.stringify(seeds[stating[0]].faults)) fail(`the ${name} seed's faults differ from the ${stating[0]} seed's`);
-const faults = stating.length ? seeds[stating[0]].faults : undefined;
+// A fault schedule belongs to a phase, set by its mark, so a seed states none.
+for (const name of served) if (seeds[name].faults !== undefined) fail(`the ${name} seed states faults, and a schedule is given by the phase mark of each step`);
 const rateLimitWindowSeconds = env.RATE_LIMIT_WINDOW_SECONDS ? Number(env.RATE_LIMIT_WINDOW_SECONDS) : undefined;
 if (Number.isNaN(rateLimitWindowSeconds) || rateLimitWindowSeconds <= 0) fail(`RATE_LIMIT_WINDOW_SECONDS ${JSON.stringify(env.RATE_LIMIT_WINDOW_SECONDS)} is not a positive number`);
 let bucketLimits;
@@ -237,7 +235,7 @@ for (const module of MODULES) {
 }
 const log = createAccessLog(env.ACCESS_LOG, Object.values(services));
 const limiter = createRateLimits({ enabled: rateLimitsOf(first) === "real", now: clock.now, windowSeconds: rateLimitWindowSeconds, bucketLimits });
-const faulter = createFaults({ config: faults, now: clock.now });
+const faulter = createFaults({ now: clock.now });
 // A faulted request is answered before the limiter sees it, as the real service's edge answers before
 // its API does, so it draws on no bucket.
 const limitedServices = Object.fromEntries(MODULES.filter((m) => services[m.name]).map((m) => [m.name, faulter.guard(limiter.guard(services[m.name], m.limits), m.faults)]));
@@ -314,7 +312,7 @@ const timing = () => ({
 async function control(req) {
   const url = new URL(req.url);
   if (url.pathname === "/_control/health")
-    return Response.json({ ok: true, shift_ms: shiftMs, ...timing(), rate_limits: rateLimitsOf(first), faults: faults ?? null, faulted: faulter.faults, services: served, counts: counts(), unsupported_calls: log.unsupportedCalls, rate_limited: limiter.rateLimited, phase: log.phase(), phases: log.phases });
+    return Response.json({ ok: true, shift_ms: shiftMs, ...timing(), rate_limits: rateLimitsOf(first), faults: faulter.schedules(), faulted: faulter.faults, services: served, counts: counts(), unsupported_calls: log.unsupportedCalls, rate_limited: limiter.rateLimited, phase: log.phase(), phases: log.phases });
   if (url.pathname === "/_control/log") return Response.json(log.lines);
   if (url.pathname === "/_control/changes") return Response.json(changesAnswer());
   if (url.pathname === "/_control/state") {
@@ -323,7 +321,7 @@ async function control(req) {
       shift_ms: shiftMs,
       ...timing(),
       rate_limits: rateLimitsOf(first),
-      faults: faults ?? null,
+      faults: faulter.schedules(),
       faulted: faulter.faults,
       counts: counts(),
       unsupported_calls: log.unsupportedCalls,
@@ -335,15 +333,23 @@ async function control(req) {
   }
   if (url.pathname === "/_control/phase" && req.method === "POST") {
     let name;
+    let faults;
     try {
-      ({ name } = await req.json());
+      ({ name, faults = {} } = await req.json());
     } catch {
       return Response.json({ ok: false, error: "the phase mark is not JSON" }, { status: 400 });
     }
     // A phase names a key of the health's phases, so it is kept to a plain identifier.
     if (typeof name !== "string" || !/^[a-z][a-z0-9_]*$/.test(name)) return Response.json({ ok: false, error: `the phase name ${JSON.stringify(name)} is not a lowercase identifier` }, { status: 400 });
+    if (typeof faults !== "object" || faults === null || Array.isArray(faults)) return Response.json({ ok: false, error: "the phase mark's faults is not an object of schedules by service" }, { status: 400 });
+    for (const [service, schedule] of Object.entries(faults)) {
+      if (!served.includes(service)) return Response.json({ ok: false, error: `the phase mark gives faults for ${JSON.stringify(service)}, which is not served` }, { status: 400 });
+      const problem = validateFaults(schedule);
+      if (problem) return Response.json({ ok: false, error: `the phase mark's ${service} ${problem}` }, { status: 400 });
+    }
     const previous = log.setPhase(name);
     beginSpan(name);
+    faulter.setSchedules(faults);
     return Response.json({ ok: true, phase: name, previous });
   }
   const records = url.pathname.match(/^\/_control\/records\/([a-z]+)$/);

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from typing import Final
 
+import httpx
 import pytest
 
 REPO_DIR: Final[Path] = Path(__file__).resolve().parent.parent
@@ -46,6 +47,20 @@ TEST_FAULTS: Final[dict[str, int]] = {
     "rate_limit_episode_seconds": 2,
     "transient_error_every": 50,
     "unreadable_every": 60,
+}
+# The Google schedule in the faulted fakes, on other periods than the rest, so a test can tell that
+# each service keeps its own; its faults fall well before the next ones after its episode.
+TEST_GOOGLE_FAULTS: Final[dict[str, int]] = {
+    "after_requests": 1,
+    "rate_limit_episode_every": 39,
+    "rate_limit_episode_seconds": 2,
+    "transient_error_every": 33,
+    "unreadable_every": 37,
+}
+TEST_SCHEDULES: Final[dict[str, dict[str, int]]] = {
+    "slack": TEST_FAULTS,
+    "linear": TEST_FAULTS,
+    "google": TEST_GOOGLE_FAULTS,
 }
 _LAUNCHER_READY_TIMEOUT_SECONDS: Final[float] = 15.0
 _LAUNCHER_STOP_TIMEOUT_SECONDS: Final[float] = 5.0
@@ -236,9 +251,9 @@ def unlimited_fakes(tmp_path: Path) -> Iterator[RunningFakes]:
 
 @pytest.fixture
 def faulted_fakes(tmp_path: Path) -> Iterator[RunningFakes]:
-    """The real launcher on the fixture seeds of every service, the Slack seed stating `TEST_FAULTS`
-    and the others leaving the schedule to it."""
-    seed_dir = _rewritten_seed_dir(
-        tmp_path, "faulted-seeds", lambda service, seed: {**seed, "faults": TEST_FAULTS} if service == "slack" else seed
-    )
-    yield from _running_fakes(tmp_path / "faulted-fakes", seed_dir)
+    """The real launcher on the fixture seeds of every service, its agent phase marked with a fault
+    schedule for each: Slack and Linear on `TEST_FAULTS`, Google on `TEST_GOOGLE_FAULTS`."""
+    for running in _running_fakes(tmp_path / "faulted-fakes", FIXTURES_DIR / "seed"):
+        mark = httpx.post("{}/_control/phase".format(running.control_url), json={"name": "agent", "faults": TEST_SCHEDULES})
+        assert mark.status_code == 200, mark.text
+        yield running
