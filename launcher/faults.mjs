@@ -32,7 +32,7 @@
 const PERIOD_KEYS = { rate_limit_episode: "rate_limit_episode_every", transient_error: "transient_error_every", unreadable: "unreadable_every" };
 const KNOWN_KEYS = new Set(["after_requests", "rate_limit_episode_seconds", ...Object.values(PERIOD_KEYS)]);
 
-// Why a seed's `faults` cannot be served, or null when it can. Mirrored by the harness's parse_faults.
+// Why a service's fault schedule cannot be served, or null when it can.
 export function validateFaults(config) {
   if (config === undefined) return null;
   if (typeof config !== "object" || config === null || Array.isArray(config)) return "faults must be an object";
