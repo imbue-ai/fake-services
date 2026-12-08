@@ -171,11 +171,18 @@ const tooComplex = (cost) =>
     { status: 400 },
   );
 // How Linear misbehaves (see faults.mjs): the hourly refusal with Retry-After, and an internal
-// server error as a GraphQL server answers one, an HTTP 500 whose errors name no code.
+// server error in the shape Linear's own SDK classifies as one: it reads `extensions.type` and
+// matches "internal error" (packages/sdk/src/error.ts), never `extensions.code`, and every error
+// Linear sends carries the lowercase `type` beside `userError` and `userPresentableMessage`. The
+// HTTP 500 is not measured: nothing documents Linear's status for an internal error.
+const internalError = () => {
+  const message = "Something went wrong. Please try again.";
+  return Response.json({ errors: [{ message: "Internal server error", extensions: { type: "internal error", code: "INTERNAL_SERVER_ERROR", userError: false, userPresentableMessage: message } }] }, { status: 500 });
+};
 export const faults = {
   rateLimited: (req, url, retryAfterSeconds) =>
     Response.json(rateLimited("Rate limit exceeded: too many requests in the last hour."), { status: 429, headers: { "Retry-After": String(retryAfterSeconds) } }),
-  transientError: () => Response.json({ errors: [{ message: "Internal server error", extensions: { code: "INTERNAL_SERVER_ERROR" } }] }, { status: 500 }),
+  transientError: () => internalError(),
 };
 
 // See rate_limits.mjs for what a policy holds.
