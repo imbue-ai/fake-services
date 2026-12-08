@@ -3493,7 +3493,15 @@ def test_linear_and_google_misbehave_in_their_own_shapes(faulted_external_servic
         for answer in served
         if answer.status_code != 200 or "errors" in answer.json()
     ] == []
-    assert (failed.status_code, failed.json()["errors"][0]["message"]) == (500, "Internal server error")
+    # Linear's SDK classifies an error by `extensions.type` alone, so the type is what makes this an
+    # internal error to a client built on it.
+    assert failed.status_code == 500
+    assert failed.json()["errors"][0]["extensions"] == {
+        "type": "internal error",
+        "code": "INTERNAL_SERVER_ERROR",
+        "userError": False,
+        "userPresentableMessage": "Something went wrong. Please try again.",
+    }
     assert (unreadable.status_code, unreadable.headers["content-type"].split(";")[0]) == (503, "text/html")
     assert refused.status_code == 429
     assert refused.json()["errors"][0]["extensions"]["code"] == "RATELIMITED"
