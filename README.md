@@ -118,7 +118,9 @@ Linear `organization`, `teams`, `users`, `labels`, `projects`, `cycles`, `issues
 Google `users` (accounts, shared by every product), `labels`, `messages` and `label_changes` (Gmail)
 and `events` (Calendar). The fixture seeds under [`tests/fixtures/seed/`](tests/fixtures/seed/) are
 complete small examples of every service, and [`tests/fixtures/update/`](tests/fixtures/update/) an
-update to each; the record shapes are what each service module's `add` reads
+update to each; their records are drawn in part from
+[onyx-dot-app/EnterpriseRAG-Bench](https://github.com/onyx-dot-app/EnterpriseRAG-Bench), whose MIT
+licence is `tests/fixtures/ENTERPRISERAG_BENCH_LICENSE`. The record shapes are what each service module's `add` reads
 (`launcher/slack.mjs`, `launcher/linear.mjs`, `launcher/google/gmail.mjs`,
 `launcher/google/calendar.mjs`). Timestamps everywhere are ISO 8601 with a UTC offset
 (`2026-03-20T21:00:00.000Z`), and dates are `YYYY-MM-DD`; the launcher reads them with JavaScript's
