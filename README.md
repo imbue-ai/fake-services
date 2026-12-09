@@ -22,10 +22,10 @@ emulators the launcher:
 - logs every request, and serves control endpoints for adding records, reading the state, reading
   what a phase changed and marking phases, on a port of their own.
 
-This repository is a fork of the fakes the Imbue Studio evals use (`apps/minds_evals` in
-`mngr-internal`), with their history; it is meant for the tests of
-[datalib](https://github.com/imbue-ai/datalib) and anything else that reads these services. The
-complete reference for the launcher's interface is the header comment of
+The fakes began inside `mngr-internal`'s `apps/minds_evals`, the Imbue Studio evals, and moved here
+with their history. The evals install this repository, pinned to a commit, as do the tests of
+[datalib](https://github.com/imbue-ai/datalib); anything else that reads these services can do the
+same. The complete reference for the launcher's interface is the header comment of
 [`launcher/launcher.mjs`](launcher/launcher.mjs), and for each service the header of its module;
 the tests under [`tests/`](tests/) show every behaviour in use.
 
@@ -118,7 +118,9 @@ Linear `organization`, `teams`, `users`, `labels`, `projects`, `cycles`, `issues
 Google `users` (accounts, shared by every product), `labels`, `messages` and `label_changes` (Gmail)
 and `events` (Calendar). The fixture seeds under [`tests/fixtures/seed/`](tests/fixtures/seed/) are
 complete small examples of every service, and [`tests/fixtures/update/`](tests/fixtures/update/) an
-update to each; the record shapes are what each service module's `add` reads
+update to each; their records are drawn in part from
+[onyx-dot-app/EnterpriseRAG-Bench](https://github.com/onyx-dot-app/EnterpriseRAG-Bench), whose MIT
+licence is `tests/fixtures/ENTERPRISERAG_BENCH_LICENSE`. The record shapes are what each service module's `add` reads
 (`launcher/slack.mjs`, `launcher/linear.mjs`, `launcher/google/gmail.mjs`,
 `launcher/google/calendar.mjs`). Timestamps everywhere are ISO 8601 with a UTC offset
 (`2026-03-20T21:00:00.000Z`), and dates are `YYYY-MM-DD`; the launcher reads them with JavaScript's
@@ -270,39 +272,24 @@ seed and the rate limits and faults of the real service (the interface is docume
 in `launcher.mjs`'s `MODULES`. Its seed is `<name>.json` and its port `<NAME>_PORT`. A Google
 product is a module under `launcher/google/` (see `launcher/google.mjs`).
 
-## Keeping up with mngr-internal
+## Changing the fakes with the Imbue Studio evals
 
-This repository's history is mngr-internal's history of these files, filtered
-to them by `git filter-repo`, with this repository's own commits on top. To
-bring later mngr-internal changes across: filter mngr-internal's `main` the
-same way into a fresh clone (the filter is deterministic, so the result shares
-this history), merge it here, run `scripts/port_launcher_tests.py` (which
-rewrites tests the merge brought across from the monorepo's dialect into this
-repository's) and the tests. The filter, run in a fresh clone of mngr-internal:
+`mngr-internal` installs this package into its eval box image and for its own tests from the one
+commit its `apps/minds_evals/imbue/minds_evals/templates/environment/external_services/package.json`
+pins (`"fake-services": "github:imbue-ai/fake-services#<commit>"`); its `main` pins a commit of
+`main` here. A change that needs both repositories is made on a branch of the same name in each:
 
-```sh
-P=apps/minds_evals/imbue/minds_evals
-git filter-repo --force --refs main \
-    --path $P/resources/external_services/launcher/ \
-    --path $P/resources/external_services/launcher.mjs \
-    --path $P/resources/external_services/curl_shim.sh \
-    --path $P/templates/environment/external_services/ \
-    --path $P/test_fixtures/external_services/ \
-    --path $P/test_external_services_launcher.py \
-    --path-rename $P/resources/external_services/launcher.mjs:launcher/launcher.mjs \
-    --path-rename $P/resources/external_services/launcher/:launcher/ \
-    --path-rename $P/resources/external_services/curl_shim.sh:curl_shim.sh \
-    --path-rename $P/templates/environment/external_services/: \
-    --path-rename $P/test_fixtures/external_services/:tests/fixtures/ \
-    --path-rename $P/test_external_services_launcher.py:tests/test_launcher.py
-```
+1. Branch here under the mngr-internal branch's name (`mngr/<name>` there is `mngr/<name>` here),
+   make the change with its tests, and push.
+2. In mngr-internal, `just minds-evals-fake-services-pin` moves the pin to the tip of this
+   repository's branch of the same name (`main` when there is none), relocks `package-lock.json`,
+   and reinstalls the packages its tests run against; commit the result there. Its `test-minds-evals`
+   CI job fails while the pin names a commit that is not on `main` here, which keeps the next two
+   steps in order.
+3. Merge this repository's pull request first.
+4. In mngr-internal, `just minds-evals-fake-services-pin main`, commit, and merge its pull request.
 
-Its root commit must come out as `053697c`; if it does not, the filter has
-drifted and the merge would bring a second copy of the history. A file the
-fork has rewritten keeps the fork's version where the two disagree:
-`README.md` is this repository's own, and `curl_shim.sh` keeps the fork's
-handling of latchkey's curl config file, which `tests/test_curl_shim.py`
-covers.
+A change made here alone reaches the evals the same way: merge it, then move the pin to `main`.
 
 ## Developing
 
