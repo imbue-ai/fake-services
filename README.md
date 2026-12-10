@@ -27,7 +27,8 @@ with their history. The evals install this repository, pinned to a commit, as do
 [datalib](https://github.com/imbue-ai/datalib); anything else that reads these services can do the
 same. The complete reference for the launcher's interface is the header comment of
 [`launcher/launcher.mjs`](launcher/launcher.mjs), and for each service the header of its module;
-the tests under [`tests/`](tests/) show every behaviour in use.
+[`docs/services.md`](docs/services.md) summarises what each fake serves, and the tests under
+[`tests/`](tests/) show every behaviour in use.
 
 ## Running the launcher
 
@@ -188,7 +189,7 @@ user by quota units a minute, Calendar per user by requests a minute. A refused 
 limit, is logged with the limit that refused it, and is counted under `rate_limited` by
 `<service>:<bucket>`. `"rate_limits": "none"` serves every request unlimited and without the
 headers. The limits, with the documentation and measurements they come from, are each module's
-`limits` export.
+`limits` export; [`docs/services.md`](docs/services.md) lists them with the shape of each refusal.
 
 A phase mark (`POST /_control/phase`) may give a fault schedule to each service by name, and that
 service then misbehaves on it until the next mark: after the first `after_requests` of its requests
@@ -201,6 +202,9 @@ restarts each count, so a mark that gives a service no schedule runs it unfaulte
 phase, before any mark, has none. See the header of [`launcher/faults.mjs`](launcher/faults.mjs).
 
 ## What the fakes serve
+
+[`docs/services.md`](docs/services.md) lists, for each service, the calls and search operators it
+answers, its rate limits and transient error, and the keys it counts as unsupported.
 
 **Calls the fakes do not support are counted, not hidden.** A fake that answers "no such method" for
 a Slack method, answers a public Linear field, argument or filter key empty, or answers a Google path
